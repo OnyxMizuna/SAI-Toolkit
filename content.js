@@ -957,6 +957,16 @@ window.__SAI_DEBUG_MODE__ = DEBUG_MODE;
 // =============================================================================
 // Using createElement('script') with src (not inline code) for MV3 compliance
 // The script file is part of the extension bundle (web_accessible_resources)
+// The page interceptor runs before the asynchronous UI initializer. Keep a
+// bounded, metadata-only startup buffer so the first history response is not lost.
+let saiStatsEventHandler = null;
+const saiEarlyStatsEvents = [];
+window.addEventListener('message', event => {
+    if (event.source !== window || !['SAI_MESSAGES_LOADED','SAI_NEW_MESSAGE','SAI_USER_MESSAGE_SENT'].includes(event.data?.type)) return;
+    if (saiStatsEventHandler) { void saiStatsEventHandler(event).catch(error => console.warn('[Stats] Event failed:', error.message)); return; }
+    if (saiEarlyStatsEvents.length >= 100) saiEarlyStatsEvents.shift();
+    saiEarlyStatsEvents.push(event);
+});
 const interceptScript = document.createElement('script');
 
 // Get correct URL for the script file (Chrome vs Firefox API differences)
@@ -1024,6 +1034,8 @@ debugLog('[Stats] Injection script added to page context (EARLY)');
     let sidebarLayoutBodyObserver = null;
     let sidebarLayoutBodyClassRafPending = false;
     let sidebarTrackedPanels = [];
+    // Needed by initializeStyles() before the later sidebar helper definitions.
+    const nativeRulebookPickerSelector = '[data-testid="ConversationRulebookPicker-Modal"]';
 
     debugLog('[Core] Content script loaded - starting initialization...');
     debugLog('[Core] Storage object available:', typeof storage !== 'undefined');
@@ -1667,21 +1679,8 @@ debugLog('[Stats] Injection script added to page context (EARLY)');
 
         injectSidebarCSS();
 
-        // Start the body-class observer that drives Sidebar Layout state. The
-        // observer waits for document.body internally, so it's safe to call
-        // before the body exists. This replaces ~30 chained body:has() rules
-        // with simple class selectors — fixes the 8s+ forced reflows reported
-        // on older CPUs during typing. (Defined later in the IIFE — defer the
-        // call so the function is in scope when the page actually has a body.)
-        const startObserverWhenReady = () => {
-            if (typeof startSidebarLayoutBodyClassObserver === 'function') {
-                startSidebarLayoutBodyClassObserver();
-            } else {
-                // Function defined later in the same IIFE; retry once microtask is clear
-                setTimeout(startObserverWhenReady, 0);
-            }
-        };
-        startObserverWhenReady();
+        // initializeStyles() starts the body-class observer inside initializeMainCode.
+        // Its functions are not visible in this outer scope. Never poll for them here.
     }
     
     // Inject the Style tab's overrides (bubble BGs, button hover, background image)
@@ -2217,10 +2216,15 @@ div.flex.grow.flex-col.top-0.left-0.w-full.h-full.bg-gray-2 {
   padding-right: 0 !important;
   padding-left: 16px !important;
   padding-top: 0px !important;
-  align-items: flex-start;
   box-sizing: border-box !important;
   overflow-x: visible !important;
   max-height: calc(100vh - 56px) !important;
+}
+
+/* Story Mode has its own native footer row without a fixed width.
+   Keep its native cross-axis stretch so the composer cannot shrink left. */
+div.flex.grow.flex-col.top-0.left-0.w-full.h-full.bg-gray-2:not([data-testid="StoryPageContent"]) {
+  align-items: flex-start;
 }
 
 @media (min-width: 1000px) {
@@ -2491,6 +2495,7 @@ button[data-testid="ContextCapIndicator-Button"] {
     // background IndexedDB store and accessed via SAI_STATS_* messages (sendStatsMessage).
     let loadedMessageIds = []; // Store message IDs from GET /messages response
     let messageIdToIndexMap = {}; // Map bot message IDs to their order in the conversation
+    let saiHistoryWindow = null; // in-memory metadata only, scoped to current conversation
     // Separate from messageIdToIndexMap on purpose: that map's keys are
     // window-relative 0-based positions (GET /messages is windowed to
     // ?limit=50, and existing fallback lookups throughout this file compute
@@ -2857,7 +2862,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         // timestamp). At startup messageTimestamps is empty and SAI_MESSAGES_LOADED
         // rebuilds the map directly anyway, so skip the background round-trip entirely
         // until timestamps exist — avoids a wasted SAI_STATS_GET_CHARACTER on every load.
-        if (!Object.keys(messageTimestamps).length) {
+        if (Object.keys(messageIdToIndexMap).length || !Object.keys(messageTimestamps).length) {
             debugLog('[Stats] buildIndexMapFromStats - no timestamps yet, skipping (rebuilt by MESSAGES_LOADED)');
             return;
         }
@@ -3119,10 +3124,10 @@ button[data-testid="ContextCapIndicator-Button"] {
             messageId: messageId,
             characterId: characterId,
             model: stats.model || null,
-            max_tokens: stats.settings?.max_new_tokens || stats.max_tokens || null,
-            temperature: stats.settings?.temperature || stats.temperature || null,
-            top_p: stats.settings?.top_p || stats.top_p || null,
-            top_k: stats.settings?.top_k || stats.top_k || null,
+            max_tokens: stats.settings?.max_new_tokens ?? stats.max_tokens ?? null,
+            temperature: stats.settings?.temperature ?? stats.temperature ?? null,
+            top_p: stats.settings?.top_p ?? stats.top_p ?? null,
+            top_k: stats.settings?.top_k ?? stats.top_k ?? null,
             role: stats.role || null
         };
 
@@ -3433,15 +3438,44 @@ button[data-testid="ContextCapIndicator-Button"] {
     // These handlers receive postMessage events from the injected page-context script
     // =============================================================================
     
-    window.addEventListener('message', async (event) => {
+    async function handleSaiStatsEvent(event) {
         if (event.source !== window) return;
-        
+
         // Listen for network interception data from page context
         if (event.data.type === 'SAI_MESSAGES_LOADED') {
             debugLog('[Stats] Received SAI_MESSAGES_LOADED from page context');
-            const { conversationId, botMessages, userMessages, label, numMessages } = event.data;
+            let { botMessages, userMessages, label, numMessages, characterId, olderPage, cursor } = event.data;
+            const routeCharacter = getCurrentCharacterId();
             const explicitRouteId = window.location.pathname.match(/\/(?:[a-z]{2}\/)?(?:chat|story)\/[^/]+\/([^/]+)/i)?.[1];
-            if (explicitRouteId && conversationId && explicitRouteId !== conversationId) return;
+            const conversationId = event.data.conversationId || explicitRouteId || null;
+            if (!routeCharacter || (characterId && routeCharacter.toLowerCase() !== characterId.toLowerCase()) ||
+                (explicitRouteId && conversationId && explicitRouteId.toLowerCase() !== conversationId.toLowerCase())) return;
+            if (!Array.isArray(botMessages) || !Array.isArray(userMessages)) return;
+            const freshBotMessages = botMessages;
+            // Preserve the newest history window when older pages arrive. Only merge a
+            // page linked to a cursor already in this conversation's native window.
+            if (olderPage) {
+                if (!saiHistoryWindow || saiHistoryWindow.id !== conversationId || !cursor ||
+                    !saiHistoryWindow.rows.has(cursor)) return;
+                for (const row of botMessages) saiHistoryWindow.rows.set(row.id, {...row, bot:true});
+                for (const row of userMessages) saiHistoryWindow.rows.set(row.id, {...row, bot:false});
+                // Bound metadata growth independently of the exporter's full history.
+                if (saiHistoryWindow.rows.size > 2000) { saiHistoryWindow = null; return; }
+                botMessages = [...saiHistoryWindow.rows.values()].filter(row=>row.bot);
+                userMessages = [...saiHistoryWindow.rows.values()].filter(row=>!row.bot);
+                numMessages = saiHistoryWindow.total ?? numMessages;
+            } else {
+                saiHistoryWindow = {id:conversationId, total:numMessages, rows:new Map([
+                    ...botMessages.map(row=>[row.id,{...row,bot:true}]),
+                    ...userMessages.map(row=>[row.id,{...row,bot:false}])])};
+            }
+            if (conversationId !== currentConversationId) {
+                statsInsertedForMessageIds.clear();
+                statsInsertionInProgress.clear();
+                pendingNewMessageCount = 0;
+            }
+            botMessageIds.clear();
+            for (const msg of botMessages) botMessageIds.add(msg.id);
             
             // =================================================================
             // HANDLE CHAT LABEL FOR PAGE TITLE (extracted from GET /messages)
@@ -3662,16 +3696,20 @@ button[data-testid="ContextCapIndicator-Button"] {
                 debugLog('[Stats MESSAGES_LOADED] Last 5 combined mappings:', Object.keys(messageIdToIndexMap).slice(-5).map(k => `${k}: ${messageIdToIndexMap[k]}`));
             }
             
-            // Store stats for bot messages
-            for (const msg of botMessages) {
+            statsFailedForWrappers = new WeakSet();
+            // Render known stored evidence immediately; subsequent history writes trigger a refresh.
+            setTimeout(() => processMessagesForStats(false), 0);
+            // Persist only the newly observed page, not all accumulated older windows.
+            for (const msg of freshBotMessages) {
                 if (msg.id) {
                     botMessageIds.add(msg.id);
 
                     // Check if stats already exist in storage (to preserve POST data)
                     const existingStats = await getStatsForMessage(msg.id);
+                    if (getCurrentCharacterId() !== routeCharacter || (getCurrentConversationId() && getCurrentConversationId() !== conversationId)) break;
                     
                     debugLog('[Stats MESSAGES_LOADED] Processing message:', msg.id.substring(0, 8));
-                    debugLog('[Stats MESSAGES_LOADED] Message createdAt:', msg.createdAt, 'as Date:', new Date(msg.createdAt).toISOString());
+                    debugLog('[Stats MESSAGES_LOADED] Message createdAt:', msg.createdAt);
                     debugLog('[Stats MESSAGES_LOADED] Existing stats:', existingStats);
                     
                     // Only update if we don't have stats yet, or if we're adding NEW data
@@ -3691,13 +3729,13 @@ button[data-testid="ContextCapIndicator-Button"] {
                         debugLog('[Stats MESSAGES_LOADED] Model has arrow format - PRESERVING:', existingStats.model);
                         // Model already has the full "request → response" format - don't overwrite!
                         // This data came from POST /chat which includes the actual engine field
-                    } else if (!existingStats.model && msg.inference_model && msg.inference_settings) {
+                    } else if (!existingStats.model && (msg.inference_model || msg.inference_settings)) {
                         debugLog('[Stats MESSAGES_LOADED] Updating with inference data from GET');
                         // We don't have model data yet AND we have inference data - update
                         const stats = {
                             role: 'bot',
-                            model: msg.inference_model,
-                            settings: msg.inference_settings
+                            model: msg.inference_model || null,
+                            settings: msg.inference_settings || null
                             // Timestamp is handled by messageTimestamps map, not stored here
                         };
                         await storeStatsForMessage(msg.id, stats, conversationId);
@@ -3749,7 +3787,11 @@ button[data-testid="ContextCapIndicator-Button"] {
         
         if (event.data.type === 'SAI_NEW_MESSAGE') {
             debugLog('[Stats] Received SAI_NEW_MESSAGE from page context');
-            const { messageId, conversationId, model, settings, createdAt, role, isAlternative, isRegenerationRequested, altMessageId, prevId, responseContentLength, responseEngine, userMessageSentAt } = event.data;
+            statsFailedForWrappers = new WeakSet();
+            const { messageId, conversationId, model, settings, createdAt, role, isAlternative, isRegenerationRequested, altMessageId, prevId, responseContentLength, responseEngine, userMessageSentAt, characterId } = event.data;
+            const activeCharacter = getCurrentCharacterId();
+            const activeConversation = getCurrentConversationId();
+            if (!activeCharacter || (characterId && characterId !== activeCharacter) || (activeConversation && conversationId && activeConversation !== conversationId)) return;
             
             debugLog('[Stats CONTENT] ========== RECEIVED SAI_NEW_MESSAGE ==========');
             debugLog('[Stats CONTENT] Message ID:', messageId);
@@ -4045,7 +4087,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             setTimeout(() => processMessagesForStats(true), 500);
             setTimeout(() => processMessagesForStats(true), 1000);
         }
-    });
+    }
     
     // Cache for title update feature setting (avoid repeated storage reads)
     let cachedShowChatNameInTitle = null;
@@ -7096,9 +7138,16 @@ button[data-testid="ContextCapIndicator-Button"] {
                 ? `chat-${safeCharName}-${chatLabel.replace(/[^a-zA-Z0-9-_ ]/g, '').trim()}-${dateStr}.json`
                 : `chat-${safeCharName}-${dateStr}.json`;
             downloadFile(JSON.stringify(exportData, null, 2), filename, 'application/json');
+            if (messages.exportVerification?.warning) alert(`Chat export saved: ${exportData.messageCount} retrieved messages (native count: ${messages.exportVerification.nativeCount}). Completeness could not be independently verified.`);
             
             debugLog('[Export] JSON export complete:', filename, 'with', exportData.messageCount, 'messages');
+        
         } catch (error) {
+            if (error.message === 'Export cancelled') {
+                debugLog('[Export] JSON export cancelled by user');
+                alert('Export cancelled.');
+                return;
+            }
             console.error('[Export] JSON export failed:', error);
             alert('Failed to export chat: ' + error.message);
         }
@@ -7263,9 +7312,15 @@ button[data-testid="ContextCapIndicator-Button"] {
                 ? `chat-${safeBotName}-${chatLabel.replace(/[^a-zA-Z0-9-_ ]/g, '').trim()}-${dateStr}.html`
                 : `chat-${safeBotName}-${dateStr}.html`;
             downloadFile(html, filename, 'text/html');
+            if (messages.exportVerification?.warning) alert(`Chat export saved: ${messages.messages.length} retrieved messages (native count: ${messages.exportVerification.nativeCount}). Completeness could not be independently verified.`);
             
             debugLog('[Export] HTML export complete:', filename);
-        } catch (error) {
+                } catch (error) {
+            if (error.message === 'Export cancelled') {
+                debugLog('[Export] HTML export cancelled by user');
+                alert('Export cancelled.');
+                return;
+            }
             console.error('[Export] HTML export failed:', error);
             alert('Failed to export chat: ' + error.message);
         }
@@ -11736,8 +11791,9 @@ button[data-testid="ContextCapIndicator-Button"] {
     // The native panel headings below are the same ones used by the existing
     // Generation Settings and Memories feature code. Unknown/localized markup
     // deliberately falls back to the native modal instead of guessing from size.
+    // The Rulebook picker marker is initialized in the early state block above.
     function sidebarModalSelector() {
-        return 'div.fixed[class*="left-1/2"][class*="top-1/2"], div.fixed[style*="left: 50%"], div.fixed[style*="left:50%"], [role="dialog"], [aria-modal="true"], dialog[open], div.fixed.inset-0:not([aria-hidden="true"]):not(:empty), div.fixed.inset-0.z-\\[10000\\] > div.bg-white.dark\\:bg-gray-3.rounded-xl';
+        return nativeRulebookPickerSelector + ', div.fixed[class*="left-1/2"][class*="top-1/2"], div.fixed[style*="left: 50%"], div.fixed[style*="left:50%"], [role="dialog"], [aria-modal="true"], dialog[open], div.fixed.inset-0:not([aria-hidden="true"]):not(:empty), div.fixed.inset-0.z-\\[10000\\] > div.bg-white.dark\\:bg-gray-3.rounded-xl';
     }
 
     function isVisibleSidebarCandidate(modal) {
@@ -11748,7 +11804,7 @@ button[data-testid="ContextCapIndicator-Button"] {
     }
 
     function classifySidebarPanel(modal) {
-        if (modal.classList.contains('size-full') || modal.classList.contains('toolkit-modal-container') ||
+        if (modal.matches(nativeRulebookPickerSelector) || modal.classList.contains('size-full') || modal.classList.contains('toolkit-modal-container') ||
             modal.classList.contains('sai-placeholder-modal') || modal.querySelector('button[aria-label="Set Model"]')) return null;
         // Only the panel's own first heading (not headings in a nested dialog).
         const selector = sidebarModalSelector();
@@ -11774,6 +11830,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             if (kind) known.set(modal, kind);
         }
         for (const modal of candidates) {
+            if (modal.matches(nativeRulebookPickerSelector)) { hasUnknown = true; continue; }
             if (known.has(modal)) continue;
             if (Array.from(known.keys()).some(panel => modal.contains(panel))) continue;
             hasUnknown = true;
@@ -11857,7 +11914,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             if (!document.body) { setTimeout(attach, 50); return; }
             observer.observe(document.body, {
                 childList: true, subtree: true, attributes: true, characterData: true,
-                attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'inert', 'role', 'aria-modal']
+                attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'inert', 'role', 'aria-modal', 'data-testid']
             });
             updateSidebarLayoutBodyClasses();
         };
@@ -12265,6 +12322,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 pendingNewMessageCount--;
                 debugLog('[Stats RETRY] Decremented pendingNewMessageCount to:', pendingNewMessageCount);
             }
+            void processMessagesForStats(false);
             return;
         }
 
@@ -12286,7 +12344,9 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         }
         
         // Try to insert
-        const success = await insertStatsForRegeneratedMessage(messageId, model, settings, createdAt);
+        let success = false;
+        try { success = await insertStatsForRegeneratedMessage(messageId, model, settings, createdAt); }
+        catch (error) { statsInsertionInProgress.delete(messageId); debugLog('[Stats RETRY] Render failed:', error.message); }
         
         // If failed and not yet inserted, retry
         if (!success && !statsInsertedForMessageIds.has(messageId)) {
@@ -12392,26 +12452,10 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         const fullStats = await getStatsForMessage(messageId);
         debugLog('[Stats REGEN] Full stats from storage:', fullStats);
         
-        const hasSettings = fullStats?.max_tokens !== null && fullStats?.max_tokens !== undefined;
-        const hasModel = fullStats?.model || model;
         const hasTimestamp = fullStats?.timestamp || createdAt;
         
-        if (statsEnabled && hasModel) {
-            let modelDisplay = fullStats?.model || model;
-            if (!showModelDetails && modelDisplay && modelDisplay.includes('→')) {
-                modelDisplay = modelDisplay.split('→')[0].trim();
-            }
-            
-            if (hasSettings) {
-                displayLines.push(modelDisplay);
-                displayLines.push(compactStats
-                    ? `${fullStats.max_tokens} | ${fullStats.temperature.toFixed(2)} | ${fullStats.top_p} | ${fullStats.top_k}`
-                    : `Tokens: ${fullStats.max_tokens} | Temp: ${fullStats.temperature.toFixed(2)} | Top P: ${fullStats.top_p} | Top K: ${fullStats.top_k}`);
-            } else if (modelDisplay) {
-                displayLines.push(modelDisplay);
-            }
-        }
-        
+        if (statsEnabled) displayLines.push(...generationDisplayLines(fullStats, model, showModelDetails, compactStats));
+
         if (timestampEnabled && hasTimestamp) {
             const timestamp = await formatTimestamp(fullStats?.timestamp || createdAt);
             if (timestamp) {
@@ -12462,6 +12506,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         // Re-read the live DOM so we update the block that is actually attached
         // (not a stale or removed one) instead of duplicating.
         statsDiv = headerContainer.querySelector('.generation-stats');
+        if (!statsDiv && isStoryMode()) statsDiv = headerContainer.closest('div.flex.flex-col.gap-0, div.flex.flex-col.gap-md')?.querySelector(':scope > .generation-stats');
 
         if (!statsDiv) {
             // Create new stats div
@@ -12593,7 +12638,23 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             }
             anchors++;
         }
-        return anchors ? messageIdToIndexMap[offset + index] || null : null;
+        if (anchors) return messageIdToIndexMap[offset + index] || null;
+        // Isolated worlds often have no native IDs at all. Accept only the complete
+        // current history window, with consistent role and version structure at
+        // every position. Never pick a group by a globally matching version count.
+        if (!currentConversationId || wrappers.length !== count || count < 2 ||
+            (getCurrentConversationId() && getCurrentConversationId() !== currentConversationId)) return null;
+        for (let i = 0; i < wrappers.length; i++) {
+            const expected = messageIdToIndexMap[i];
+            const counter = findVersionCounter(wrappers[i]);
+            const bot = !!counter || !!wrappers[i].querySelector('a[href*="/chatbot/"], .rounded-\\[4px_20px_20px_20px\\]');
+            const user = !!wrappers[i].querySelector('.rounded-\\[20px_4px_20px_20px\\]');
+            if (!expected || (bot && user) || (!bot && !user) || bot !== botMessageIds.has(expected)) return null;
+            const group = alternativeMessageGroups[versionGroupForId(expected)];
+            if (counter && Number(counter.textContent.trim().split('/')[1]) !== (group?.length || 1)) return null;
+            if (!counter && group?.length > 1) return null;
+        }
+        return messageIdToIndexMap[index] || null;
     }
 
     function resolveVersionMessageId(versionCounter) {
@@ -12616,6 +12677,21 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         // Require the complete group to be known. Do not infer missing versions.
         if (!Array.isArray(group) || group.length !== total) return null;
         return group[current - 1]?.id || null;
+    }
+
+    function generationDisplayLines(stats, fallbackModel, showModelDetails, compactStats) {
+        const lines = [];
+        const model = stats?.model || fallbackModel;
+        if (typeof model === 'string' && model.trim()) lines.push(showModelDetails ? model : model.split('→')[0].trim());
+        const numeric = value => value != null && value !== '' && Number.isFinite(Number(value));
+        const parts = [];
+        for (const [key,label] of [['max_tokens','Tokens'],['temperature','Temp'],['top_p','Top P'],['top_k','Top K']]) {
+            if (!numeric(stats?.[key])) continue;
+            const value = key === 'temperature' ? Number(stats[key]).toFixed(2) : String(stats[key]);
+            parts.push(compactStats && ['max_tokens','temperature','top_p','top_k'].every(k=>numeric(stats?.[k])) ? value : `${label}: ${value}`);
+        }
+        if (parts.length) lines.push(parts.join(' | '));
+        return lines;
     }
 
     async function processMessagesForStats(skipVersionCounterMessages = false) {
@@ -12658,6 +12734,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         // Calculate offset: if page shows fewer messages than stored, offset to the end
         const messagesOnPage = messageWrappers.length;
         const storageOffset = Math.max(0, totalMessages - messagesOnPage);
+        const historyMatchesRoute = !getCurrentConversationId() || getCurrentConversationId() === currentConversationId;
         debugLog('[Stats] Messages on page:', messagesOnPage, 'Storage offset:', storageOffset);
 
         // Process messages in reverse order (bottom to top, newest first)
@@ -12761,7 +12838,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                         // Use cached storageOffset calculated at start of function
                         const correctedIndex = storageOffset + messageIndex;
                         
-                        if (messageIdToIndexMap[correctedIndex] !== undefined) {
+                        if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
                             messageId = messageIdToIndexMap[correctedIndex];
                             debugLog('[Stats] Using fallback messageId from index map:', messageId);
                         }
@@ -12777,7 +12854,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                                 console.log('[Stats] Storage has arrow format:', latestStats.model);
                                 console.log('[Stats] Display shows:', existingText);
                             }
-                            if (!existingText.includes('→')) {
+                            if (statsEnabled && generationDisplayLines(latestStats, null, showModelDetails, compactStats).some(line => !existingText.includes(line))) {
                                 // Stats are outdated - remove and re-insert
                                 debugLog('[Stats] OUTDATED! Removing old stats div and re-inserting...');
                                 // Forget the removed block's IDs too, otherwise the
@@ -12802,9 +12879,12 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                                 messageIndex--;
                                 continue;
                             }
+                        } else if (statsEnabled && latestStats && generationDisplayLines(latestStats, null, showModelDetails, compactStats).some(line => !existingStatsDiv.textContent.includes(line))) {
+                            statsInsertedForMessageIds.delete(messageId);
+                            if (existingStatsDiv.dataset.versionId) statsInsertedForMessageIds.delete(existingStatsDiv.dataset.versionId);
+                            existingStatsDiv.remove();
+                            delete actionContainer.dataset.statsFinalized;
                         } else {
-                            debugLog('[Stats] Storage does not have arrow format, skipping update');
-                            debugLog('[Stats] Stats already present, skipping');
                             messageIndex--;
                             continue;
                         }
@@ -12842,7 +12922,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     let preCheckMessageId = extractMessageId(wrapper);
                     if (!preCheckMessageId) {
                         const correctedIndex = storageOffset + messageIndex;
-                        if (messageIdToIndexMap[correctedIndex] !== undefined) {
+                        if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
                             preCheckMessageId = messageIdToIndexMap[correctedIndex];
                         }
                     }
@@ -12879,7 +12959,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                         debugLog('[Stats DISPLAY] Fallback - correctedIndex:', correctedIndex, 'map has:', messageIdToIndexMap[correctedIndex]);
                     }
                     debugLog('[Stats] Extracted messageId:', messageId, 'messageIndex:', messageIndex, 'correctedIndex:', correctedIndex, 'map has:', messageIdToIndexMap[correctedIndex]);
-                    if (messageIdToIndexMap[correctedIndex] !== undefined) {
+                    if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
                         messageId = messageIdToIndexMap[correctedIndex];
                         if (DEBUG_MODE) {
                             debugLog('[Stats DISPLAY] Using mapped messageId:', messageId);
@@ -12894,7 +12974,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 
                 // Skip if this message was already handled or is being handled by insertStatsWithRetry
                 // This prevents duplicate stats when both paths try to insert
-                if (messageId && ((!hasVersionCounter && statsInsertedForMessageIds.has(messageId)) || statsInsertionInProgress.has(messageId))) {
+                if (messageId && statsInsertionInProgress.has(messageId)) {
                     debugLog('[Stats DISPLAY] Message already handled or in progress by insertStatsForRegeneratedMessage, skipping');
                     delete actionContainer.dataset.statsProcessing;
                     messageIndex--;
@@ -12953,33 +13033,13 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 debugLog('[Stats] Checking stats content:', generationStats);
                 
                 // Check for model and settings (new flat format with max_tokens)
-                const hasSettings = generationStats.max_tokens !== null && generationStats.max_tokens !== undefined;
-                const hasModel = generationStats.model;
                 const hasTimestamp = generationStats.timestamp;
                 
                 // Build display components based on settings
                 let displayLines = [];
                 
-                if (statsEnabled && hasSettings && hasModel) {
-                    debugLog('[Stats] Has full stats with settings');
-                    const maxTokens = generationStats.max_tokens;
-                    const temperature = generationStats.temperature;
-                    const topP = generationStats.top_p;
-                    const topK = generationStats.top_k;
-                    
-                    // Process model name based on showModelDetails setting
-                    let modelDisplay = generationStats.model;
-                    if (!showModelDetails && modelDisplay.includes('→')) {
-                        // Truncate to just the requested model (before the arrow)
-                        modelDisplay = modelDisplay.split('→')[0].trim();
-                    }
+                if (statsEnabled) displayLines.push(...generationDisplayLines(generationStats, null, showModelDetails, compactStats));
 
-                    displayLines.push(modelDisplay);
-                    displayLines.push(compactStats
-                        ? `${maxTokens} | ${temperature.toFixed(2)} | ${topP} | ${topK}`
-                        : `Tokens: ${maxTokens} | Temp: ${temperature.toFixed(2)} | Top P: ${topP} | Top K: ${topK}`);
-                }
-                
                 if (timestampEnabled && hasTimestamp) {
                     const timestamp = await formatTimestamp(generationStats.timestamp);
                     if (DEBUG_MODE) {
@@ -13124,7 +13184,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     // Fallback to combined index map if extraction failed
                     if (!messageId) {
                         const correctedIndex = storageOffset + messageIndex;
-                        if (messageIdToIndexMap[correctedIndex] !== undefined) {
+                        if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
                             messageId = messageIdToIndexMap[correctedIndex];
                             debugLog('[Stats] User message - using fallback from combined index map:', messageId);
                         }
@@ -13134,7 +13194,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     debugLog('[Stats] User message - generationStats:', generationStats);
                     
                     // Skip if this message was already handled or is being handled
-                    if (messageId && (statsInsertedForMessageIds.has(messageId) || statsInsertionInProgress.has(messageId))) {
+                    if (messageId && statsInsertionInProgress.has(messageId)) {
                         debugLog('[Stats] User message already handled or in progress, skipping');
                         delete actionContainer.dataset.statsProcessing;
                         messageIndex--;
@@ -14269,6 +14329,12 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
     // =============================================================================
     // =============================================================================
     
+    // Register only once every helper/state declaration is initialized. Events
+    // received during startup are replayed in order; subsequent events use the same handler.
+    saiStatsEventHandler = handleSaiStatsEvent;
+    for (const event of saiEarlyStatsEvents.splice(0)) {
+        void handleSaiStatsEvent(event).catch(error => console.warn('[Stats] Startup event failed:', error.message));
+    }
     } // End of initializeMainCode function
     
     // =============================================================================

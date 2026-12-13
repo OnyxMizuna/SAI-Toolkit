@@ -444,7 +444,7 @@ The **iOS**-marked steps above, gathered for a phone-only run:
 - [ ] Test both extensions' overlapping UI features independently and together, including recovery/auto-retry and native Rulebook/Lorebook attachment. Confirm no duplicate sends, no broken streaming, no stale CSS, and retained QoL-only features.
 - [ ] Preserve v1.3.2 Orion background holding/reconnect, Drive and bridge tests above. Firefox alternate manifest must have identical resources to main Firefox manifest.
 
-## 13. v1.3.3 release candidate — native dialog and export regressions
+## 14. v1.3.3 release candidate — native dialog and export regressions
 
 - [ ] Sidebar enabled, open Generation Settings and Memories individually and together; verify scrolling, close controls, native visibility, backdrop and split panel layout.
 - [ ] With each panel open, open a generated image, gallery, model selector, Attach Rulebook, Attach Lorebook, and a confirmation dialog. Verify native layout, width, backdrop, navigation, buttons and restoration after closing. Unknown or localized dialogs must remain native.
@@ -456,3 +456,20 @@ The **iOS**-marked steps above, gathered for a phone-only run:
 - [ ] Import a malformed profiles value in a disposable test profile; open generation controls without crash and verify original value is not automatically overwritten.
 - [ ] Verify the v1 capability interface and coexistence with the latest QoL in both initialization orders. Test overlapping styling, stats, profiles, failure recovery and network interception.
 - [ ] Repeat Orion/iOS background suspension and Drive backup/restore checks before store submission. Persistent export checkpoints are not implemented in this candidate.
+
+## 15. Firefox for Android (142+) release gate
+
+- [ ] Revalidate Firefox MV2 package with the explicit Android minimum; keep desktop minimum at 140. No change to the Gecko ID or permissions.
+- [ ] Install on actual Firefox for Android, test extension popup at phone widths, native chat header button, settings, and switching chats.
+- [ ] Test portrait, landscape, split-screen, soft keyboard, app switching and return. Native image viewer, gallery, model selector, Memories and attachment dialogs must stay usable; narrow screens do not pin panels.
+- [ ] Open the native public Rulebook picker (`ConversationRulebookPicker-Modal`) before its usual dialog styling mounts; it must never be pinned. Verify attachment after the first prompt and reload independently of visual behavior.
+- [ ] Generate/regenerate Chat and Story messages, verify historical metadata after backgrounding, then test JSON/HTML export, cancellation, file saving, and optional Drive authentication/sync on device.
+- [ ] Repeat with current QoL where supported. Keep Android compatibility unconfirmed until real-device tests pass.
+
+## 1.3.4 emergency regression checks
+
+- [ ] Upgrade from 1.3.2 and 1.3.3 without clearing data; existing generation stats display after the first load, including model-only records and missing/zero settings.
+- [ ] Verify Fetch and XHR history/generations, initial page load and a background tab, Chat and Story, refresh and switching conversations.
+- [ ] Switch two separate groups with equal version counts; verify correct stored model per message; no attribution if identity remains ambiguous.
+- [ ] Export the reported 51/53 conversation in JSON and HTML. Retrieved rows must be downloadable with an uncertainty warning when links cannot verify completeness. Network failures or repeating nonterminal pages must still fail.
+- [ ] Live Chrome, Firefox desktop and Android, Orion; Toolkit alone and with QoL. Keep generated images and attachment dialogs native.

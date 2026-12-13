@@ -29,12 +29,15 @@ The extension is optimized for minimal performance impact:
 
 ## Installation
 
-### Firefox
+### Firefox desktop (140+)
 1. Download the extension folder
 2. Open Firefox and navigate to `about:debugging`
 3. Click "This Firefox" → "Load Temporary Add-on"
 4. Select the `manifest.json` file from the extension folder
 5. The extension will be active on spicychat.ai
+
+### Firefox for Android (142+)
+The same Firefox MV2 package is intended for desktop and Android. Install the signed add-on through Firefox Add-ons when listed for Android. For temporary testing, follow [Mozilla’s Android extension development guide](https://extensionworkshop.com/documentation/develop/developing-extensions-for-firefox-for-android/). Narrow screens retain native dialogs rather than pinning desktop side panels. Android device testing is required before listing the release as compatible.
 
 ### Chrome/Edge
 1. Download the extension folder

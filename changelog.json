@@ -1,5 +1,14 @@
 [
   {
+    "version": "1.3.4",
+    "date": "December 13, 2026",
+    "features": [
+      "Emergency fix for missing generation statistics: buffer startup metadata, observe history via Fetch and XHR, and display known model information even when inference settings are incomplete.",
+      "Restore chat export when terminal pagination returns a different native message count; retain explicit uncertainty metadata instead of rejecting the download. Network failures and stalled pagination still fail.",
+      "Preserve v1.3.3 native dialog isolation and Firefox Android support."
+    ]
+  },
+  {
     "version": "1.3.3",
     "date": "December 13, 2026",
     "features": [
@@ -7,6 +16,7 @@
       "Generation stats now capture Story Mode Fetch responses and use each request’s own model and settings, instead of borrowing metadata from another generation.",
       "Chat exports retain the native count separately from unique retrieved messages, report count discrepancies, and accept a lower count only with terminal pagination and connected predecessor evidence.",
       "Invalid stored generation profiles no longer crash profile loading.",
+      "Added an explicit native Rulebook picker layout safeguard, a responsive extension popup, and separate Firefox desktop (140+) and Android (142+) manifest minimums.",
       "Includes the previous Story Mode numbering, regeneration identity, large-export progress/retry/cancel and read-only extension capability improvements contributed on November 26."
     ]
   },

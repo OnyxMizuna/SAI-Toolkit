@@ -114,13 +114,65 @@
     }
     window.__SAI_STATS_INTERCEPTED__ = true;
     
-    function isGenerationPost(method, url) {
-        if (String(method || '').toUpperCase() !== 'POST') return false;
+    function apiURL(url) {
         try {
             const parsed = new URL(url, location.href);
-            return /(?:^|\.)(?:nd-api\.com|spicychat\.ai)$/i.test(parsed.hostname) &&
-                /\/(?:chat|story|story-chat)\/?$/i.test(parsed.pathname);
+            return /(?:^|\.)(?:nd-api\.com|spicychat\.ai)$/i.test(parsed.hostname) ? parsed : null;
+        } catch (_) { return null; }
+    }
+    function isGenerationCandidate(method, url) {
+        const parsed = apiURL(url);
+        return String(method || '').toUpperCase() === 'POST' && !!parsed &&
+            /\/(?:chat|story)(?:[-/]|$)/i.test(parsed.pathname) &&
+            !/(?:image|rulebook|lorebook|attach|memor(?:y|ies)|report|feedback|rating|delete|settings)/i.test(parsed.pathname);
+    }
+    function isGenerationPost(method, url, body) {
+        if (!isGenerationCandidate(method, url)) return false;
+        const parsed = apiURL(url);
+        if (/\/(?:chat|story|story-chat)\/?$/i.test(parsed.pathname)) return true;
+        try {
+            const data = typeof body === 'string' ? JSON.parse(body) : body;
+            return !!data && (typeof data.message === 'string' || data.continue_chat === true ||
+                !!data.alt_message_id || !!data.inference_model || !!data.inference_settings);
         } catch (_) { return false; }
+    }
+    function historyURL(method, url) {
+        const parsed = apiURL(url);
+        return String(method || '').toUpperCase() === 'GET' && parsed &&
+            /\/characters\/[^/]+\/messages(?:\/[^/]+)?\/?$/i.test(parsed.pathname) ? parsed : null;
+    }
+    function emitHistory(data, parsed) {
+        if (!data || !Array.isArray(data.messages)) return;
+        const path = parsed.pathname.match(/\/characters\/([^/]+)\/messages(?:\/([^/]+))?\/?$/i);
+        const rows = data.messages.filter(m => m && typeof m.id === 'string' && m.id);
+        const rowWithConversation = rows.find(m => m.conversation_id || m.conversationId || m.chat_id);
+        const conversationId = path?.[2] || data.conversation_id || data.conversationId || data.chat_id ||
+            rowWithConversation?.conversation_id || rowWithConversation?.conversationId || rowWithConversation?.chat_id || null;
+        const botMessages = [], userMessages = [];
+        for (const m of rows) {
+            const role = String(m.role || '').toLowerCase();
+            const rawTime = m.createdAt ?? m.created_at;
+            const time = typeof rawTime === 'number' ? rawTime : typeof rawTime === 'string' && rawTime.trim() ? (Number.isFinite(Number(rawTime)) ? Number(rawTime) : Date.parse(rawTime)) : NaN;
+            const common = {id:m.id, createdAt:Number.isFinite(time) ? time : null};
+            if (['bot','assistant','character','ai'].includes(role)) botMessages.push({...common,
+                inference_model:m.inference_model || m.inferenceModel || null,
+                inference_settings:m.inference_settings || m.inferenceSettings || null,
+                is_alternative:!!m.is_alternative, prev_id:m.prev_id || null});
+            else if (role === 'user') userMessages.push(common);
+        }
+        // Never send text or credentials in this metadata event.
+        window.postMessage({type:'SAI_MESSAGES_LOADED', characterId:path?.[1] || null,
+            conversationId, label:data.label || null,
+            numMessages:typeof data.num_messages === 'number' ? data.num_messages : null,
+            olderPage:parsed.searchParams.has('last_id'), cursor:parsed.searchParams.get('last_id'), botMessages,userMessages}, '*');
+        loadedMessageIds = botMessages.map(m=>m.id).reverse().slice(-MAX_LOADED_MESSAGE_IDS);
+    }
+    function generationResponse(data) {
+        if (!data || data.success === false || data.error || data.data?.success === false || data.data?.error) return null;
+        const message = data.message || data.data?.message || data.result?.message || data.response?.message;
+        if (!message || typeof message.id !== 'string' || !message.id ||
+            !['bot','assistant','character','ai'].includes(String(message.role || 'bot').toLowerCase())) return null;
+        return {...data, message, engine:data.engine || data.data?.engine || data.result?.engine || data.response?.engine || message.engine || null};
     }
     let loadedMessageIds = [];
     // Memory optimization: Maximum message IDs to track (prevents unbounded growth)
@@ -315,93 +367,16 @@
     XMLHttpRequest.prototype.send = function(body) {
         debugLog('[Stats] XHR send intercepted:', this._method, this._url);
         
-        // GET /messages - loading message history
-        if (this._method === 'GET' && this._url && this._url.includes('/messages')) {
-            debugLog('[Stats] Setting up load handler for GET /messages');
-            this.addEventListener('load', function() {
-                debugLog('[Stats] GET /messages load event fired');
-                try {
-                    debugLog('[Stats] Attempting to parse response...');
-                    const response = JSON.parse(this.responseText);
-                    debugLog('[Stats] Response parsed, top-level keys:', Object.keys(response));
-                    
-                    // Extract conversation_id and label from response
-                    const conversationId = response.conversation_id || response.chat_id || response.id || null;
-                    const label = response.label || null;
-                    // This endpoint is windowed (the live app calls it with
-                    // ?limit=50, and never fetches the rest of a long
-                    // conversation's history unless the user scrolls up), but
-                    // num_messages reports the conversation's true total
-                    // regardless of the limit — content.js uses it to
-                    // calibrate its message-index numbering against the real
-                    // total instead of restarting from 0 for whatever window
-                    // happened to load on this page visit.
-                    const numMessages = typeof response.num_messages === 'number' ? response.num_messages : null;
-                    debugLog('[ChatTitle XHR] ========== GET /messages RESPONSE ==========');
-                    debugLog('[ChatTitle XHR] Full response keys:', Object.keys(response));
-                    debugLog('[ChatTitle XHR] Extracted conversation ID:', conversationId);
-                    debugLog('[ChatTitle XHR] Extracted label:', label);
-                    debugLog('[ChatTitle XHR] Label type:', typeof label);
-                    debugLog('[Stats] Extracted conversation ID:', conversationId, 'label:', label);
-                    
-                    if (response.messages && Array.isArray(response.messages)) {
-                        const botMessages = response.messages.filter(msg => msg.role === 'bot');
-                        const userMessages = response.messages.filter(msg => msg.role === 'user');
-                        
-                        debugLog('[Stats] GET /messages - found', botMessages.length, 'bot messages');
-                        
-                        // Log first bot message to see what fields are available
-                        if (botMessages.length > 0) {
-                            debugLog('[Stats] Sample bot message from GET:', {
-                                id: botMessages[0].id,
-                                createdAt: botMessages[0].createdAt,
-                                inference_model: botMessages[0].inference_model,
-                                inference_settings: botMessages[0].inference_settings,
-                                chat_id: botMessages[0].chat_id,
-                                allKeys: Object.keys(botMessages[0])
-                            });
-                        }
-                        
-                        // Send data to content script (including label for page title)
-                        const messageData = {
-                            type: 'SAI_MESSAGES_LOADED',
-                            conversationId: conversationId, // Include conversation ID
-                            label: label, // Include label for page title
-                            numMessages: numMessages, // True conversation total, for index calibration
-                            botMessages: botMessages.map(msg => ({
-                                id: msg.id,
-                                createdAt: msg.createdAt,
-                                inference_model: msg.inference_model,
-                                inference_settings: msg.inference_settings,
-                                is_alternative: msg.is_alternative || false,
-                                prev_id: msg.prev_id || null
-                            })),
-                            userMessages: userMessages.map(msg => ({
-                                id: msg.id,
-                                createdAt: msg.createdAt
-                            }))
-                        };
-                        debugLog('[ChatTitle XHR] Sending postMessage SAI_MESSAGES_LOADED');
-                        debugLog('[ChatTitle XHR] Message data includes label:', label);
-                        window.postMessage(messageData, '*');
-                        debugLog('[Stats] Sent SAI_MESSAGES_LOADED postMessage with label:', label);
-                        
-                        loadedMessageIds = botMessages.map(msg => msg.id).reverse();
-                        // Limit array size to prevent memory growth
-                        if (loadedMessageIds.length > MAX_LOADED_MESSAGE_IDS) {
-                            loadedMessageIds = loadedMessageIds.slice(-MAX_LOADED_MESSAGE_IDS);
-                        }
-                    } else {
-                        debugLog('[Stats] No messages array in response:', response);
-                    }
-                } catch (e) {
-                    console.error('[Stats] Error parsing messages response:', e);
-                }
-            });
-        }
-        
+        // History observations are equivalent on Fetch and XHR.
+        const history = historyURL(this._method, this._url);
+        if (history) this.addEventListener('load', function() {
+            if (this.status < 200 || this.status >= 300) return;
+            try { emitHistory(this.responseType === 'json' ? this.response : JSON.parse(this.responseText), history); }
+            catch (error) { debugLog('[Stats] History response unavailable:', error.message); }
+        }, {once:true});
+
         // Model override: Force inference_model for POST /chat or /story requests
-        if (isGenerationPost(this._method, this._url) && modelOverride !== null) {
+        if (isGenerationPost(this._method, this._url, body) && modelOverride !== null) {
             const urlLower = this._url.toLowerCase();
             if (urlLower.includes('/chat') || urlLower.includes('/story')) {
                 console.warn('[SAI Model Override XHR] Intercepted POST', this._url, '| modelOverride =', modelOverride);
@@ -424,7 +399,7 @@
 
         // POST /chat or /story-chat - new message generation
         // Story mode may use a different endpoint, so check for both
-        const isChatPost = isGenerationPost(this._method, this._url);
+        const isChatPost = isGenerationPost(this._method, this._url, body);
 
         // ------------------------------------------------------------------
         // MESSAGE RECOVERY: snapshot outgoing message text and watch for
@@ -489,6 +464,7 @@
                 {
                     // Capture the POST send timestamp for user message
                     const userMessageTimestamp = Date.now();
+                    const requestCharacterId = parsedBody.character_id || location.pathname.match(/\/(?:chat|story)\/([^/]+)/i)?.[1] || null;
 
                     // Capture regeneration signals from the REQUEST body. The
                     // response payload alone can't distinguish regenerations
@@ -505,14 +481,15 @@
                         debugLog('[Stats] POST response received');
                         try {
                             if (this.status < 200 || this.status >= 300) return;
-                            const response = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
+                            const response = generationResponse(this.responseType === 'json' ? this.response : JSON.parse(this.responseText));
+                            if (!response) return;
                             debugLog('[Stats] POST response structure - top-level keys:', Object.keys(response));
                             
                             // Handle bot message (response.message)
                             if (response.message && response.message.id) {
                                 const messageId = response.message.id;
                                 const createdAt = response.message.createdAt || response.message.created_at || null;
-                                const conversationId = response.message.conversation_id || response.message.chat_id || response.chat_id || response.conversation_id || null;
+                                const conversationId = response.message.conversation_id || response.message.conversationId || response.message.chat_id || response.chat_id || response.conversation_id || null;
                                 
                                 // Check if this is a regeneration (alternative message)
                                 // IMPORTANT: prev_id exists for ALL messages (points to preceding message in conversation)
@@ -541,7 +518,7 @@
                                 // Extract model info - use response.engine first (actual model used)
                                 // Fall back to this request’s requested model
                                 const responseModel = response.engine || null;
-                                const requestModel = requestGeneration.model;
+                                const requestModel = requestGeneration.model || response.message.inference_model || null;
                                 
                                 // Build model display string
                                 let modelDisplay;
@@ -568,10 +545,11 @@
                                 // Send to content script
                                 window.postMessage({
                                     type: 'SAI_NEW_MESSAGE',
+                                    characterId: requestCharacterId,
                                     messageId: messageId,
                                     conversationId: conversationId,
                                     model: modelDisplay,
-                                    settings: requestGeneration.settings,
+                                    settings: requestGeneration.settings || response.message.inference_settings || null,
                                     createdAt: createdAt,
                                     role: 'bot',
                                     isAlternative: isAlternative,
@@ -641,7 +619,7 @@
         
         // Model override: Force inference_model for POST /chat or /story requests (fetch version)
         const urlString = typeof url === 'string' ? url : url?.toString();
-        if (isGenerationPost(options?.method, urlString) && modelOverride !== null) {
+        if (isGenerationPost(options?.method, urlString, options?.body) && modelOverride !== null) {
             const urlLower = urlString.toLowerCase();
             if (urlLower.includes('/chat') || urlLower.includes('/story')) {
                 console.warn('[SAI Model Override FETCH] Intercepted POST', urlString, '| modelOverride =', modelOverride);
@@ -694,7 +672,9 @@
         let altMessageIdFromRequest = null;
 
         // POST /chat or /story via fetch
-        const isFetchChatPost = isGenerationPost(options?.method || (url instanceof Request ? url.method : 'GET'), url instanceof Request ? url.url : url);
+        const fetchMethod = options?.method || (url instanceof Request ? url.method : 'GET');
+        const fetchRequestURL = url instanceof Request ? url.url : url;
+        let isFetchChatPost = isGenerationCandidate(fetchMethod, fetchRequestURL);
         let requestGeneration = { model: null, settings: null };
         let hasUserMessage = false;
         let requestBody = null;
@@ -704,6 +684,8 @@
                 else if (url instanceof Request && options?.body == null) requestBody = await url.clone().json();
             } catch (_) { /* Never consume or alter the original request body. */ }
         }
+
+        isFetchChatPost = isGenerationPost(fetchMethod, fetchRequestURL, requestBody);
 
         // Message Recovery snapshot (fetch path) — see XHR path for the full
         // rationale. We hold the snapshot in this closure and only persist it
@@ -730,6 +712,7 @@
             }
         }
 
+        const requestCharacterId = requestBody?.character_id || location.pathname.match(/\/(?:chat|story)\/([^/]+)/i)?.[1] || null;
         if (isFetchChatPost) {
             userMessageTimestamp = Date.now();
             if (requestBody) {
@@ -758,6 +741,11 @@
         }
         if (recoverySnapshot && response && !response.ok) {
             emitMessageSendFailed(recoverySnapshot, 'fetch-status-' + response.status);
+        }
+
+        const history = !options?.__saiExportRead && historyURL(fetchMethod, fetchRequestURL);
+        if (history && response.ok && !/text\/event-stream|ndjson/i.test(response.headers.get('content-type') || '')) {
+            try { response.clone().json().then(data => emitHistory(data, history)).catch(() => {}); } catch (_) {}
         }
 
         // Intercept GET /v2/characters/{id} - character details for page title
@@ -799,14 +787,15 @@
         }
         
         // Check response for message ID
-        if (isFetchChatPost && response.ok) {
+        if (isFetchChatPost && response.ok && !/text\/event-stream|ndjson/i.test(response.headers.get('content-type') || '')) {
             try {
-                const data = await response.clone().json();
+                const data = generationResponse(await response.clone().json());
+                if (!data) return response;
                 
                 if (data.message && data.message.id) {
                     const messageId = data.message.id;
                     const createdAt = data.message.createdAt || data.message.created_at || null;
-                    const conversationId = data.message.conversation_id || data.message.chat_id || data.chat_id || data.conversation_id || null;
+                    const conversationId = data.message.conversation_id || data.message.conversationId || data.message.chat_id || data.chat_id || data.conversation_id || null;
                     
                     // Check if this is a regeneration (alternative message)
                     // IMPORTANT: prev_id exists for ALL messages (points to preceding message in conversation)
@@ -820,7 +809,7 @@
                     // Extract model info - use response.engine first (actual model used)
                     // Fall back to this request’s requested model
                     const responseModel = data.engine || null;
-                    const requestModel = requestGeneration.model;
+                    const requestModel = requestGeneration.model || data.message.inference_model || null;
                     
                     // Build model display string
                     let modelDisplay;
@@ -835,7 +824,7 @@
                     }
                     
                     // Get settings from this request if available
-                    const settings = requestGeneration.settings;
+                    const settings = requestGeneration.settings || data.message.inference_settings || null;
                     
                     debugLog('[Stats] Got message ID from fetch response:', messageId, 'conversation:', conversationId);
                     debugLog('[Stats] Request model:', requestModel, 'Response model:', responseModel, 'Display:', modelDisplay);
@@ -847,6 +836,7 @@
                     // This ensures the message timestamp is captured
                     window.postMessage({
                         type: 'SAI_NEW_MESSAGE',
+                        characterId: requestCharacterId,
                         messageId: messageId,
                         conversationId: conversationId,
                         model: modelDisplay,

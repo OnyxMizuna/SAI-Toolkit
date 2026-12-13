@@ -444,7 +444,7 @@ window.addEventListener('message', async function(event) {
                 const timer = setTimeout(() => requestController.abort(), 45000);
                 let retryAfter = 0;
                 try {
-                    const response = await fetch(url, { method: 'GET', headers, credentials: 'include', signal: requestController.signal });
+                    const response = await fetch(url, { method: 'GET', headers, credentials: 'include', signal: requestController.signal, __saiExportRead: true });
                     if (!response.ok) {
                         const error = new Error(`HTTP ${response.status}`);
                         error.permanent = ![408, 425, 429, 500, 502, 503, 504].includes(response.status);
@@ -527,12 +527,13 @@ window.addEventListener('message', async function(event) {
         const uniqueCount = messagesById.size;
         const countMismatch = nativeCount !== null && nativeCount !== uniqueCount;
         const linksVerified = countMismatch && termination === 'empty-page' ? verifyExportLinks(messagesById) : null;
-        if (nativeCount !== null && uniqueCount < nativeCount && !linksVerified) {
-            throw new Error(`Incomplete or unverified export: got ${uniqueCount} of ${nativeCount} reported messages; predecessor evidence is insufficient`);
-        }
+        // An exhausted endpoint can have an advisory native count that includes deleted
+        // messages or alternatives. Preserve retrieved rows and label uncertainty;
+        // network failures, repeated cursors and invalid pages still fail above.
         const exportVerification = {
             nativeCount, uniqueCount, countMismatch, termination,
             predecessorLinksVerified: linksVerified,
+            warning: countMismatch && !linksVerified ? 'Native count differs from retrieved history; completeness could not be independently verified.' : null,
             status: nativeCount !== null && uniqueCount === nativeCount ? 'count-matched' :
                 linksVerified ? 'linked-history-count-mismatch' : 'terminal-pagination-count-not-verified'
         };
