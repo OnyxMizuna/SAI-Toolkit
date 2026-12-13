@@ -1023,6 +1023,7 @@ debugLog('[Stats] Injection script added to page context (EARLY)');
     // modifications appearing broken because the IIFE never reached them.
     let sidebarLayoutBodyObserver = null;
     let sidebarLayoutBodyClassRafPending = false;
+    let sidebarTrackedPanels = [];
 
     debugLog('[Core] Content script loaded - starting initialization...');
     debugLog('[Core] Storage object available:', typeof storage !== 'undefined');
@@ -1939,7 +1940,7 @@ debugLog('[Stats] Injection script added to page context (EARLY)');
 
 /* Message contextual menu (Copy/Edit): reposition to left on mobile devices */
 @media (max-width: 999px) {
-  div.absolute.w-max.z-\\[100\\][style*="box-shadow"]:has(button[aria-label="Copy"]) {
+  body.sai-mm-sidebar-modal-open div.absolute.w-max.z-\\[100\\][style*="box-shadow"]:has(button[aria-label="Copy"]) {
     z-index: ${Z_INDEX.CONTEXT_MENU} !important;
     right: auto !important;
     left: auto !important;
@@ -2023,8 +2024,8 @@ div.flex.items-end.gap-sm[style*="margin-left"] button {
   margin-bottom: 0 !important;
 }
 
-/* Fix message box alignment */
-.flex-row-reverse { 
+/* Restrict alignment to the composer; never flip unrelated native flex rows. */
+div.flex.items-end.gap-sm[style*="margin-left"].flex-row-reverse {
   flex-direction: row !important;
 }
 
@@ -2114,145 +2115,58 @@ div.flex.flex-col.justify-undefined.items-undefined.items-center.p-md.w-full
   --left-sidebar-collapsed-width: 54px;
 }
 
-/* Base modal: pin to right, full height, square corners */
-/* Exclude image modals and toolkit modal from sidebar styling */
-div.fixed.left-1\\/2.top-1\\/2:not(.size-full):not(.toolkit-modal-container),
-div.fixed.inset-0.z-\\[10000\\]:not(.size-full) > div.bg-white.dark\\:bg-gray-3.rounded-xl {
-  position: fixed !important;
-  top: 0 !important;
-  right: 0 !important;
-  bottom: 0 !important;
-  left: auto !important;
-  transform: none !important;
-  margin: 0 !important;
-  width: var(--mm-width) !important;
-  border-radius: 0 !important;
-  z-index: ${Z_INDEX.SIDEBAR_MODAL} !important;
-  display: block !important;
-  opacity: 1 !important;
-  visibility: visible !important;
-  pointer-events: auto !important;
-}
-
-/* Exception: Keep "Select a model" modal centered and height-constrained */
-div.fixed.left-1\\/2.top-1\\/2:has(p.text-heading-6:contains("Select a model")),
-div.fixed.left-1\\/2.top-1\\/2.max-h-\\[700px\\]:has(button[aria-label="Set Model"]) {
-  position: fixed !important;
-  top: 50% !important;
-  left: 50% !important;
-  right: auto !important;
-  bottom: auto !important;
-  transform: translate(-50%, -50%) !important;
-  width: 500px !important;
-  max-width: 90vw !important;
-  height: auto !important;
-  max-height: min(700px, 90vh) !important;
-  border-radius: 0.5rem !important;
-}
-
-/* Force dark gray background on Generation Settings modal to match Memories */
-/* BUGFIX: previously ungated, so this fired in Light Mode too — one selector
-   matched [class*="bg-white"] (the LIGHT-mode class itself!) and the other
-   matched the literal Tailwind class-name string "dark:!bg-gray-6", which is
-   present in the DOM regardless of which theme is actually active. Scoped to a
-   real .dark ancestor so the override only applies when Dark Mode is genuinely
-   active; in Light Mode the modal's own bg-white already matches Memories. */
-.dark div.fixed.left-1\\/2.top-1\\/2:not(.size-full):not(.toolkit-modal-container).dark\\:\\!bg-gray-6,
-.dark div.fixed.left-1\\/2.top-1\\/2:not(.size-full):not(.toolkit-modal-container)[class*="bg-white"] {
-  background-color: rgb(26, 27, 30) !important; /* dark:bg-gray-3 color */
-}
-
-/* Align Memories header with Generation Settings header (remove center alignment) */
-div.fixed.left-1\\/2.top-1\\/2.h-full p.text-heading-6.text-center {
-  text-align: left !important;
-  padding-left: 0 !important;
-}
-
-/* Toolkit Settings modal specific adjustments */
-div.fixed.inset-0.z-\\[10000\\] {
-  position: fixed !important;
-  background: transparent !important;
-  backdrop-filter: none !important;
-  pointer-events: none !important;
-}
-
-div.fixed.inset-0.z-\\[10000\\] > div.bg-white.dark\\:bg-gray-3.rounded-xl {
-  pointer-events: auto !important;
-  max-width: var(--mm-width) !important;
-  margin: 0 !important;
-  padding: 1.5rem !important;
-}
-
-/* Inner scrollers fill */
-div.fixed.left-1\\/2.top-1\\/2:not(.size-full) [class*="overflow-y-auto"],
-div.fixed.inset-0.z-\\[10000\\] > div.bg-white.dark\\:bg-gray-3.rounded-xl [class*="overflow-y-auto"] {
-  height: 100% !important;
-  max-height: 100% !important;
-  overflow-y: auto !important;
-}
-
-/* NOTE: All body-state matchers below were originally chained body:has() rules.
-   They were replaced with body classes managed by startSidebarLayoutBodyClassObserver()
-   to avoid catastrophic forced reflows during typing on slower hardware. */
-
-/* Hide backdrop overlays for sidebar modals only (sidebar open, image NOT open) */
-body.sai-mm-sidebar-modal-open:not(.sai-mm-image-modal-open)
-div.fixed.inset-0:not(.z-\\[10000\\]):not(.toolkit-modal-backdrop),
-body.sai-mm-sidebar-modal-open:not(.sai-mm-image-modal-open)
-[role="presentation"][aria-hidden="true"],
-body.sai-mm-sidebar-modal-open:not(.sai-mm-image-modal-open)
-[data-overlay][aria-hidden="true"] {
-  display: none !important;
-}
-
-/* Show backdrop overlays for image modals (.size-full) */
-body.sai-mm-image-modal-open div.fixed.inset-0,
-body.sai-mm-image-modal-open [role="presentation"][aria-hidden="true"],
-body.sai-mm-image-modal-open [data-overlay][aria-hidden="true"] {
-  display: block !important;
-  backdrop-filter: blur(8px) !important;
-  background-color: rgba(0, 0, 0, 0.5) !important;
-}
-
-/* Blur sidebar modals when image modal is open */
-body.sai-mm-image-modal-open
-div.fixed.left-1\\/2.top-1\\/2:not(.size-full) {
-  filter: blur(4px) !important;
-  opacity: 0.7 !important;
-  pointer-events: none !important;
-}
-
-/* Blur sidebar modals when toolkit settings modal is open */
-body.sai-mm-toolkit-modal-open
-div.fixed.left-1\\/2.top-1\\/2:not(.size-full):not(.toolkit-modal-container) {
-  filter: blur(4px) !important;
-  opacity: 0.7 !important;
-  pointer-events: none !important;
-}
-
-/* Settings popover: keep above the sidebar */
-div[style*="position: absolute"][style*="z-index: 10000000"] {
-  z-index: ${Z_INDEX.SETTINGS_POPOVER} !important;
-  visibility: visible !important;
-  opacity: 1 !important;
-  pointer-events: auto !important;
-}
-
-/* Image modal: center between sidebars when sidebar is present */
+/* Only the positively identified, visible native panels are styled.
+   Unknown dialogs, model selectors and image lightboxes retain native layout. */
 @media (min-width: 1000px) {
-  body.sai-mm-sidebar-modal-open
-    div.fixed.left-1\\/2.top-1\\/2.size-full {
-    left: 50% !important;
-    top: 50% !important;
-    transform: translate(-50%, -50%) !important;
-    width: calc(100vw - var(--mm-gutter)) !important;
+  [data-sai-sidebar-panel] {
+    position: fixed !important;
+    top: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    left: auto !important;
+    transform: none !important;
+    margin: 0 !important;
+    width: var(--mm-width) !important;
+    max-width: min(var(--mm-width), 100vw) !important;
     height: 100vh !important;
-    margin-right: var(--mm-gutter) !important;
+    max-height: 100vh !important;
+    border-radius: 0 !important;
+    display: flex !important;
+    flex-direction: column !important;
+    overflow: hidden !important;
+    z-index: ${Z_INDEX.SIDEBAR_MODAL} !important;
   }
-
-  body.sai-mm-sidebar-modal-open
-    button.fixed.top-6.right-lg.z-\\[99999999999\\] {
-    right: calc(var(--mm-gutter) + 1.5rem) !important;
+  .dark [data-sai-sidebar-panel="generation"] {
+    background-color: rgb(26, 27, 30) !important;
+  }
+  [data-sai-sidebar-panel="memories"] p.text-heading-6.text-center {
+    text-align: left !important;
+    padding-left: 0 !important;
+  }
+  [data-sai-sidebar-panel] [class*="overflow-y-auto"] {
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+    overflow-y: auto !important;
+  }
+  [data-sai-sidebar-panel="generation"] .flex.flex-col.gap-sm.px-lg {
+    position: sticky !important;
+    bottom: 0 !important;
+    z-index: 2 !important;
+    background: inherit !important;
+  }
+  /* Mark only an unambiguous sibling backdrop of a pinned native panel. */
+  [data-sai-sidebar-backdrop] { display: none !important; }
+  body.sai-mm-gen-settings-open.sai-mm-memories-open [data-sai-sidebar-panel="generation"] {
+    bottom: auto !important;
+    height: 40vh !important;
+    max-height: 40vh !important;
+    z-index: 10000001 !important;
+  }
+  body.sai-mm-gen-settings-open.sai-mm-memories-open [data-sai-sidebar-panel="memories"] {
+    top: auto !important;
+    height: 60vh !important;
+    max-height: 60vh !important;
+    z-index: 10000000 !important;
   }
 }
 
@@ -2268,106 +2182,6 @@ div.absolute.w-max.z-\\[100\\][style*="box-shadow"]:has(button[aria-label="Copy"
 /* Allow message dropdown containers to overflow */
 div.w-full.flex.mb-lg.bg-transparent.items-center div.relative {
   overflow: visible !important;
-}
-
-/* ===== Split the sidebar when BOTH modals are open ===== */
-
-/* GENERATION SETTINGS PANEL (TOP 40vh) when BOTH modals open */
-body.sai-mm-gen-settings-open.sai-mm-memories-open
-  div.fixed.left-1\\/2.top-1\\/2.max-h-\\[600px\\]:not(.h-full):not(.size-full):not(.sai-placeholder-modal),
-body.sai-mm-gen-settings-open.sai-mm-memories-open
-  div.fixed.left-1\\/2.top-1\\/2.max-h-\\[700px\\]:not(.h-full):not(.size-full):not(.sai-placeholder-modal) {
-  position: fixed !important;
-  top: 0 !important;
-  bottom: auto !important;
-  right: 0 !important;
-  height: 40vh !important;
-  max-height: 40vh !important;
-  z-index: 10000001 !important;
-  display: flex !important;
-  flex-direction: column !important;
-  overflow: hidden !important;
-}
-
-/* MEMORY MANAGER PANEL (BOTTOM 60vh) when BOTH modals open */
-body.sai-mm-gen-settings-open.sai-mm-memories-open
-  div.fixed.left-1\\/2.top-1\\/2.h-full.max-h-\\[600px\\]:not(.size-full) {
-  position: fixed !important;
-  top: auto !important;
-  bottom: 0 !important;
-  right: 0 !important;
-  height: 60vh !important;
-  max-height: 60vh !important;
-  z-index: 10000000 !important;
-  display: flex !important;
-  flex-direction: column !important;
-  overflow: hidden !important;
-}
-
-/* When only Memory Manager is open */
-body:not(.sai-mm-gen-settings-open)
-  div.fixed.left-1\\/2.top-1\\/2.h-full.max-h-\\[600px\\]:not([hidden]):not(.hidden):not(.size-full) {
-  top: 0 !important;
-  bottom: 0 !important;
-  height: 100vh !important;
-  max-height: 100vh !important;
-  z-index: 10000000 !important;
-}
-
-/* When only Generation Settings is open */
-body:not(.sai-mm-memories-open)
-  div.fixed.left-1\\/2.top-1\\/2.max-h-\\[600px\\]:not(.h-full):not([hidden]):not(.hidden):not(.size-full),
-body:not(.sai-mm-memories-open)
-  div.fixed.left-1\\/2.top-1\\/2.max-h-\\[700px\\]:not(.h-full):not([hidden]):not(.hidden):not(.size-full) {
-  top: 0 !important;
-  bottom: 0 !important;
-  height: 100vh !important;
-  max-height: 100vh !important;
-  z-index: 10000000 !important;
-}
-
-/* ===== Generation panel internals: sticky footer & safe scroller ===== */
-
-div.fixed.left-1\\/2.top-1\\/2:has(.flex.flex-col.gap-sm.px-lg) .flex.flex-col.gap-sm.px-lg {
-  position: sticky !important;
-  bottom: 0 !important;
-  z-index: 2 !important;
-  background: inherit !important;
-}
-
-div.fixed.left-1\\/2.top-1\\/2:has(.flex.flex-col.gap-sm.px-lg) > [class*="overflow-y-auto"] {
-  flex: 1 1 auto !important;
-  min-height: 0 !important;
-  overflow-y: auto !important;
-  padding-bottom: 0.5rem !important;
-}
-
-div.fixed.left-1\\/2.top-1\\/2.max-h-\\[600px\\]:not(.h-full):not(.size-full),
-div.fixed.left-1\\/2.top-1\\/2.max-h-\\[700px\\]:not(.h-full):not(.size-full) {
-  display: flex !important;
-  flex-direction: column !important;
-}
-
-div.fixed.left-1\\/2.top-1\\/2:not(:has(.flex.flex-col.gap-sm.px-lg)) [class*="overflow-y-auto"] {
-  flex: 1 1 auto !important;
-  min-height: 0 !important;
-  overflow-y: auto !important;
-}
-
-/* Inner scrollers fill split panels when BOTH modals are open */
-body.sai-mm-gen-settings-open.sai-mm-memories-open
-  div.fixed.left-1\\/2.top-1\\/2:not(.size-full) [class*="overflow-y-auto"] {
-  height: 100% !important;
-  max-height: 100% !important;
-  overflow-y: auto !important;
-}
-
-/* Keep Generation Settings modal visible (prevent React from hiding it) */
-div.fixed.left-1\\/2.top-1\\/2.max-h-\\[600px\\]:not(.h-full):not(.size-full),
-div.fixed.left-1\\/2.top-1\\/2.max-h-\\[700px\\]:not(.h-full):not(.size-full) {
-  display: flex !important;
-  visibility: visible !important;
-  opacity: 1 !important;
 }
 
 /* ===== Chat container / gutter ===== */
@@ -2482,7 +2296,6 @@ div.flex.grow.flex-col.top-0.left-0.w-full.h-full.bg-gray-2 {
 }
 
 @media (max-width: 999px) {
-  div.fixed.left-1\\/2.top-1\\/2 { display: none !important; }
   div.flex.grow.flex-col.top-0.left-0.w-full.h-full.bg-gray-2 { 
     padding-right: 16px !important;
     max-height: 100vh !important; /* No header in narrow view, use full viewport */
@@ -2676,8 +2489,6 @@ button[data-testid="ContextCapIndicator-Button"] {
     const LAST_PROFILE_KEY = 'lastSelectedProfile';
     // NOTE: message stats no longer live in storage.local — they are owned by the
     // background IndexedDB store and accessed via SAI_STATS_* messages (sendStatsMessage).
-    let lastGenerationSettings = null;
-    let pendingMessageStats = null; // Store stats temporarily until message appears in DOM
     let loadedMessageIds = []; // Store message IDs from GET /messages response
     let messageIdToIndexMap = {}; // Map bot message IDs to their order in the conversation
     // Separate from messageIdToIndexMap on purpose: that map's keys are
@@ -2883,7 +2694,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         }
         
         // Check for short response
-        if (!shouldRegen && window.__autoRegenOnShort && responseContentLength !== undefined) {
+        if (!shouldRegen && window.__autoRegenOnShort && Number.isFinite(responseContentLength)) {
             if (responseContentLength < 50) {
                 shouldRegen = true;
                 reason = `short response (${responseContentLength} chars < 50)`;
@@ -3629,6 +3440,8 @@ button[data-testid="ContextCapIndicator-Button"] {
         if (event.data.type === 'SAI_MESSAGES_LOADED') {
             debugLog('[Stats] Received SAI_MESSAGES_LOADED from page context');
             const { conversationId, botMessages, userMessages, label, numMessages } = event.data;
+            const explicitRouteId = window.location.pathname.match(/\/(?:[a-z]{2}\/)?(?:chat|story)\/[^/]+\/([^/]+)/i)?.[1];
+            if (explicitRouteId && conversationId && explicitRouteId !== conversationId) return;
             
             // =================================================================
             // HANDLE CHAT LABEL FOR PAGE TITLE (extracted from GET /messages)
@@ -3936,14 +3749,14 @@ button[data-testid="ContextCapIndicator-Button"] {
         
         if (event.data.type === 'SAI_NEW_MESSAGE') {
             debugLog('[Stats] Received SAI_NEW_MESSAGE from page context');
-            const { messageId, conversationId, model, settings, createdAt, role, isAlternative, isRegenerationRequested, altMessageId, prevId, responseContentLength, responseEngine } = event.data;
+            const { messageId, conversationId, model, settings, createdAt, role, isAlternative, isRegenerationRequested, altMessageId, prevId, responseContentLength, responseEngine, userMessageSentAt } = event.data;
             
             debugLog('[Stats CONTENT] ========== RECEIVED SAI_NEW_MESSAGE ==========');
             debugLog('[Stats CONTENT] Message ID:', messageId);
             debugLog('[Stats CONTENT] Role:', role);
             debugLog('[Stats CONTENT] Received createdAt:', createdAt);
             debugLog('[Stats CONTENT] createdAt type:', typeof createdAt);
-            debugLog('[Stats CONTENT] createdAt as Date:', createdAt ? new Date(createdAt).toISOString() : 'null');
+            debugLog('[Stats CONTENT] createdAt:', createdAt);
             debugLog('[Stats CONTENT] Is alternative (from API):', isAlternative);
             debugLog('[Stats CONTENT] Previous message ID:', prevId);
             debugLog('[Stats CONTENT] Response content length:', responseContentLength);
@@ -4078,15 +3891,15 @@ button[data-testid="ContextCapIndicator-Button"] {
                 // record (model, settings, timestamp) with a user marker. Auto-regen flows
                 // can leave lastUserMessageTimestamp populated across the regen, which
                 // historically masked this distinction and corrupted records.
-                if ((role === 'bot' || !role) && prevId && lastUserMessageTimestamp && !isRegenerationDetected) {
+                if ((role === 'bot' || !role) && prevId && Number.isFinite(userMessageSentAt) && !isRegenerationDetected && !isStoryMode() && !botMessageIds.has(prevId)) {
                     debugLog('[Stats] Bot message has prevId - recording user message timestamp:', prevId.substring(0, 8));
 
                     // Record the user message timestamp (source of truth for display)
-                    messageTimestamps[prevId] = lastUserMessageTimestamp;
-                    debugLog('[Stats] Added user message to messageTimestamps:', prevId.substring(0, 8), '→', lastUserMessageTimestamp);
+                    if (!messageTimestamps[prevId]) messageTimestamps[prevId] = userMessageSentAt;
+                    debugLog('[Stats] Added user message to messageTimestamps:', prevId.substring(0, 8), '→', messageTimestamps[prevId]);
 
                     // Add to index map (user message comes before bot message)
-                    if (!isRegenerationDetected) {
+                    if (!isRegenerationDetected && !Object.values(messageIdToIndexMap).includes(prevId)) {
                         const currentMaxIndex = Math.max(-1, ...Object.keys(messageIdToIndexMap).map(k => parseInt(k)));
                         const userIndex = currentMaxIndex + 1;
                         messageIdToIndexMap[userIndex] = prevId;
@@ -4097,8 +3910,6 @@ button[data-testid="ContextCapIndicator-Button"] {
                     setTimeout(() => processMessagesForStats(true), 200);
                     setTimeout(() => processMessagesForStats(true), 600);
 
-                    // Clear the last user message timestamp so we don't reuse it
-                    lastUserMessageTimestamp = null;
                 }
 
                 // For bot messages, use insertStatsForRegeneratedMessage which handles the version counter UI
@@ -4229,8 +4040,6 @@ button[data-testid="ContextCapIndicator-Button"] {
                 debugLog('[Stats] Added user message to messageTimestamps:', messageId);
             }
             
-            // Store the timestamp for when we detect the user message in the DOM
-            lastUserMessageTimestamp = timestamp;
             
             // Trigger stats display for the newly sent user message (shows timestamp)
             setTimeout(() => processMessagesForStats(true), 500);
@@ -4339,7 +4148,6 @@ button[data-testid="ContextCapIndicator-Button"] {
     }
 
     // Track the last user message timestamp for later tagging
-    let lastUserMessageTimestamp = null;
     
     // Initialize the cached setting and try initial title update
     // This happens early on page load to shorten title ASAP
@@ -4408,7 +4216,13 @@ button[data-testid="ContextCapIndicator-Button"] {
     // Load profiles from storage
     async function loadProfiles() {
         const stored = await storage.get(PROFILES_KEY, '{}');
-        return JSON.parse(stored);
+        try {
+            const profiles = typeof stored === 'string' ? JSON.parse(stored) : stored;
+            return profiles && typeof profiles === 'object' && !Array.isArray(profiles) ? profiles : {};
+        } catch (error) {
+            console.warn('[Profile Controls] Invalid saved profiles; leaving stored data unchanged');
+            return {};
+        }
     }
 
     // Save profiles to storage
@@ -7268,6 +7082,8 @@ button[data-testid="ContextCapIndicator-Button"] {
                 conversationId: messages.conversation_id,
                 userPersona: messages.userPersona,
                 messageCount: messages.messages?.length || 0,
+                nativeMessageCount: messages.num_messages ?? null,
+                exportVerification: messages.exportVerification || null,
                 messages: messages.messages || []
             };
             
@@ -7430,6 +7246,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                 characterTitle: character?.title || '',
                 conversationId: messages.conversation_id,
                 messages: messages.messages || [],
+                exportVerification: messages.exportVerification || null,
                 exportedAt: new Date().toISOString(),
                 // Group chat support
                 isGroupChat,
@@ -7513,7 +7330,7 @@ button[data-testid="ContextCapIndicator-Button"] {
     function generateChatHTML(data) {
         const {
             botName, botImageUrl, userName, userImageUrl, characterTitle,
-            conversationId, messages, exportedAt,
+            conversationId, messages, exportedAt, exportVerification,
             // Group chat support
             isGroupChat = false, subCharacterMap = {}, subCharacterImageMap = {},
             // Resolved Classic Style / Custom Style / native colors and fonts
@@ -7787,6 +7604,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             <div class="export-info">
                 Exported on ${formatTime(exportedAt)} by S.AI Toolkit<br>
                 ${sortedMessages.length} messages
+                ${exportVerification?.countMismatch ? `<br>Native count: ${Number(exportVerification.nativeCount)} (differs from retrieved messages; ${exportVerification.predecessorLinksVerified ? 'predecessor links verified' : 'native count not verified'})` : ''}
             </div>
         </div>
         <div class="messages-container">
@@ -9316,6 +9134,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         shadow.appendChild(backdrop);
         shadow.appendChild(modal);
         
+        scheduleSidebarLayoutBodyClassUpdate();
         debugLog('[Core] Modal and backdrop appended to shadow DOM');
         
         // Get checkbox elements within shadow DOM
@@ -10240,6 +10059,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                     console.error('[Core] Error removing modal:', error);
                 }
                 
+                scheduleSidebarLayoutBodyClassUpdate();
                 debugLog('[Core] ===== DOM REMOVAL COMPLETE =====');
                 debugLog('[Core] Document body children count after removal:', document.body.children.length);
             }, 200);
@@ -11913,125 +11733,147 @@ button[data-testid="ContextCapIndicator-Button"] {
     // (sidebarLayoutBodyObserver and sidebarLayoutBodyClassRafPending are
     // hoisted to the top of the IIFE — see the early-declared state block.)
 
+    // The native panel headings below are the same ones used by the existing
+    // Generation Settings and Memories feature code. Unknown/localized markup
+    // deliberately falls back to the native modal instead of guessing from size.
+    function sidebarModalSelector() {
+        return 'div.fixed[class*="left-1/2"][class*="top-1/2"], div.fixed[style*="left: 50%"], div.fixed[style*="left:50%"], [role="dialog"], [aria-modal="true"], dialog[open], div.fixed.inset-0:not([aria-hidden="true"]):not(:empty), div.fixed.inset-0.z-\\[10000\\] > div.bg-white.dark\\:bg-gray-3.rounded-xl';
+    }
+
+    function isVisibleSidebarCandidate(modal) {
+        if (!modal.isConnected || modal.closest('[hidden], .hidden, [aria-hidden="true"], [inert]')) return false;
+        if (modal.style.display === 'none' || modal.style.visibility === 'hidden' || modal.style.opacity === '0') return false;
+        const style = getComputedStyle(modal);
+        return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && style.opacity !== '0';
+    }
+
+    function classifySidebarPanel(modal) {
+        if (modal.classList.contains('size-full') || modal.classList.contains('toolkit-modal-container') ||
+            modal.classList.contains('sai-placeholder-modal') || modal.querySelector('button[aria-label="Set Model"]')) return null;
+        // Only the panel's own first heading (not headings in a nested dialog).
+        const selector = sidebarModalSelector();
+        const heading = Array.from(modal.querySelectorAll('p.text-heading-6, h1, h2, h3, h4, [role="heading"], p[class*="heading"]'))
+            .find(node => node.closest(selector) === modal);
+        const label = heading?.textContent?.trim().replace(/\s+/g, ' ').toLowerCase();
+        if (label === 'generation settings') return 'generation';
+        if (label === 'memories') return 'memories';
+        return null;
+    }
+
     function updateSidebarLayoutBodyClasses() {
-        if (!document.body) return;
+        if (!sidebarLayoutBodyObserver || !document.body) return;
         const cl = document.body.classList;
-
-        const hasSidebarModal = !!document.querySelector(
-            'div.fixed.left-1\\/2.top-1\\/2:not(.size-full):not(.toolkit-modal-container)'
-        );
-        const hasImageModal = !!document.querySelector(
-            'div.fixed.left-1\\/2.top-1\\/2.size-full'
-        );
-        const hasToolkitModal = !!document.querySelector('#toolkit-modal-root .backdrop');
-        const hasGenSettings = !!document.querySelector(
-            'div.fixed.left-1\\/2.top-1\\/2.max-h-\\[600px\\]:not(.h-full):not(.size-full), ' +
-            'div.fixed.left-1\\/2.top-1\\/2.max-h-\\[700px\\]:not(.h-full):not(.size-full)'
-        );
-        const hasMemories = !!document.querySelector(
-            'div.fixed.left-1\\/2.top-1\\/2.h-full:not(.size-full):not(.toolkit-modal-container)'
-        );
-        const navCollapsed = !!document.querySelector('nav[style*="width: 54px"]');
-
-        cl.toggle('sai-mm-sidebar-modal-open', hasSidebarModal);
-        cl.toggle('sai-mm-image-modal-open', hasImageModal);
+        sidebarTrackedPanels = Array.from(document.querySelectorAll(sidebarModalSelector()));
+        const candidates = sidebarTrackedPanels.filter(isVisibleSidebarCandidate);
+        const known = new Map();
+        let hasUnknown = false;
+        for (const modal of candidates) {
+            // A surrounding dialog shell with its own classified inner panel is
+            // not a second modal. Classify leaf candidates first below.
+            const kind = classifySidebarPanel(modal);
+            if (kind) known.set(modal, kind);
+        }
+        for (const modal of candidates) {
+            if (known.has(modal)) continue;
+            if (Array.from(known.keys()).some(panel => modal.contains(panel))) continue;
+            hasUnknown = true;
+        }
+        // The settings backdrop lives inside an open ShadowRoot.
+        const hasToolkitModal = !!document.getElementById('toolkit-modal-root')?.shadowRoot?.querySelector('.backdrop');
+        // A native dialog or viewer must never compete with our pinned panels.
+        // Temporarily restore their native layout until the other dialog closes.
+        const active = !hasUnknown && !hasToolkitModal && !isNonChatPageForSidebar() && window.innerWidth >= 1000 ? known : new Map();
+        // An ambiguous duplicate panel of the same kind is not safe to pin.
+        for (const kind of ['generation', 'memories']) {
+            const panels = Array.from(active).filter(([, type]) => type === kind);
+            if (panels.length > 1) for (const [modal] of panels) active.delete(modal);
+        }
+        const backdrops = new Set();
+        for (const [panel] of active) {
+            const parent = panel.parentElement;
+            if (!parent || parent === document.body || parent === document.documentElement) continue;
+            // A shared portal/backdrop or an unrecognized structure must remain
+            // native. Only accept one direct sibling overlay owned by one panel.
+            if (candidates.filter(other => other.parentElement === parent).length !== 1) continue;
+            const overlays = Array.from(parent.children).filter(node => node !== panel && node.matches('div.fixed.inset-0[aria-hidden="true"], [data-overlay][aria-hidden="true"], [role="presentation"][aria-hidden="true"]') && !node.contains(panel) && node.childElementCount === 0);
+            if (overlays.length === 1) backdrops.add(overlays[0]);
+        }
+        for (const modal of document.querySelectorAll('[data-sai-sidebar-panel]')) {
+            if (!active.has(modal)) modal.removeAttribute('data-sai-sidebar-panel');
+        }
+        for (const [modal, kind] of active) {
+            if (modal.getAttribute('data-sai-sidebar-panel') !== kind) modal.setAttribute('data-sai-sidebar-panel', kind);
+        }
+        for (const overlay of document.querySelectorAll('[data-sai-sidebar-backdrop]')) {
+            if (!backdrops.has(overlay)) overlay.removeAttribute('data-sai-sidebar-backdrop');
+        }
+        for (const overlay of backdrops) if (!overlay.hasAttribute('data-sai-sidebar-backdrop')) overlay.setAttribute('data-sai-sidebar-backdrop', '');
+        const types = Array.from(active.values());
+        cl.toggle('sai-mm-sidebar-modal-open', active.size > 0);
+        cl.toggle('sai-mm-image-modal-open', false);
         cl.toggle('sai-mm-toolkit-modal-open', hasToolkitModal);
-        cl.toggle('sai-mm-gen-settings-open', hasGenSettings);
-        cl.toggle('sai-mm-memories-open', hasMemories);
-        cl.toggle('sai-mm-nav-collapsed', navCollapsed);
-        // Combined: any centered modal exists (sidebar OR image). Used by the
-        // chat-width adjustment rules that need to react to either.
-        cl.toggle('sai-mm-any-center-modal-open', hasSidebarModal || hasImageModal);
+        cl.toggle('sai-mm-gen-settings-open', types.includes('generation'));
+        cl.toggle('sai-mm-memories-open', types.includes('memories'));
+        cl.toggle('sai-mm-nav-collapsed', !!document.querySelector('nav[style*="width: 54px"]'));
+        cl.toggle('sai-mm-any-center-modal-open', active.size > 0);
     }
 
     function scheduleSidebarLayoutBodyClassUpdate() {
-        if (sidebarLayoutBodyClassRafPending) return;
+        if (!sidebarLayoutBodyObserver || sidebarLayoutBodyClassRafPending) return;
         sidebarLayoutBodyClassRafPending = true;
+        const observer = sidebarLayoutBodyObserver;
         requestAnimationFrame(() => {
+            if (observer !== sidebarLayoutBodyObserver) return;
             sidebarLayoutBodyClassRafPending = false;
             updateSidebarLayoutBodyClasses();
         });
     }
 
-    // A mutation is interesting only if it could change the result of one of
-    // the selectors above. We pre-filter on tagName/class patterns so we don't
-    // re-run the queries on every keystroke-induced text node change.
     function mutationCouldAffectModalState(mutation) {
+        const selector = sidebarModalSelector();
+        const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
+        if (target?.matches?.('nav, #toolkit-modal-root') || target?.closest?.(selector)) return true;
         if (mutation.type === 'attributes') {
-            // Style changes on nav (collapse/expand) or class flips on modals
-            const t = mutation.target;
-            if (!t || t.nodeType !== 1) return false;
-            if (t.tagName === 'NAV') return true;
-            if (t.matches?.('div[class*="fixed"][class*="left-1/2"][class*="top-1/2"]')) return true;
-            return false;
+            // An ancestor visibility change can hide an already pinned panel.
+            return !!target && sidebarTrackedPanels.some(panel => target.contains(panel));
         }
-        if (mutation.addedNodes.length === 0 && mutation.removedNodes.length === 0) return false;
-        const nodes = [...mutation.addedNodes, ...mutation.removedNodes];
-        for (const n of nodes) {
-            if (n.nodeType !== 1) continue;
-            if (n.tagName === 'NAV' || n.querySelector?.('nav')) return true;
-            if (n.matches?.('div[class*="fixed"][class*="left-1/2"][class*="top-1/2"]')) return true;
-            if (n.querySelector?.('div[class*="fixed"][class*="left-1/2"][class*="top-1/2"]')) return true;
-            if (n.id === 'toolkit-modal-root' || n.querySelector?.('#toolkit-modal-root')) return true;
-            if (n.classList?.contains('backdrop') && n.closest?.('#toolkit-modal-root')) return true;
+        if (mutation.type !== 'childList') return false;
+        for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
+            if (node.nodeType !== 1) continue;
+            if (node.matches?.(selector + ', nav, #toolkit-modal-root, [data-sai-sidebar-panel]') ||
+                node.querySelector?.(selector + ', nav, #toolkit-modal-root, [data-sai-sidebar-panel]')) return true;
         }
         return false;
     }
 
     function startSidebarLayoutBodyClassObserver() {
-        if (sidebarLayoutBodyObserver) return; // already running
-
-        sidebarLayoutBodyObserver = new MutationObserver((mutations) => {
-            for (const m of mutations) {
-                if (mutationCouldAffectModalState(m)) {
-                    scheduleSidebarLayoutBodyClassUpdate();
-                    return;
-                }
-            }
+        if (sidebarLayoutBodyObserver) return;
+        const observer = new MutationObserver(mutations => {
+            if (mutations.some(mutationCouldAffectModalState)) scheduleSidebarLayoutBodyClassUpdate();
         });
-
+        sidebarLayoutBodyObserver = observer;
         const attach = () => {
-            if (!document.body) {
-                // Body not ready yet — retry on next tick. (Early-inject is called
-                // before <body> exists; without this we'd race React rendering modals
-                // into the DOM before the observer ever attached.)
-                setTimeout(attach, 50);
-                return;
-            }
-            sidebarLayoutBodyObserver.observe(document.body, {
-                childList: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ['style', 'class']
+            if (observer !== sidebarLayoutBodyObserver) return;
+            if (!document.body) { setTimeout(attach, 50); return; }
+            observer.observe(document.body, {
+                childList: true, subtree: true, attributes: true, characterData: true,
+                attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'inert', 'role', 'aria-modal']
             });
-            // Critical: sweep AFTER body exists and observer is attached.
-            // The previous version ran the sweep before attach() — which meant
-            // it bailed when body didn't exist yet, then the observer never saw
-            // the modals React had already mounted. Result: body classes never
-            // got set on pages that load with a modal already open, and all of
-            // the class-based sidebar CSS sat inert.
             updateSidebarLayoutBodyClasses();
-            debugLog('[Core] Sidebar Layout body-class observer attached and swept');
         };
+        window.addEventListener('resize', scheduleSidebarLayoutBodyClassUpdate);
         attach();
     }
 
     function stopSidebarLayoutBodyClassObserver() {
-        if (sidebarLayoutBodyObserver) {
-            sidebarLayoutBodyObserver.disconnect();
-            sidebarLayoutBodyObserver = null;
-        }
-        if (document.body) {
-            document.body.classList.remove(
-                'sai-mm-sidebar-modal-open',
-                'sai-mm-image-modal-open',
-                'sai-mm-toolkit-modal-open',
-                'sai-mm-gen-settings-open',
-                'sai-mm-memories-open',
-                'sai-mm-nav-collapsed',
-                'sai-mm-any-center-modal-open'
-            );
-        }
+        sidebarLayoutBodyObserver?.disconnect();
+        sidebarLayoutBodyObserver = null;
+        sidebarLayoutBodyClassRafPending = false;
+        sidebarTrackedPanels = [];
+        window.removeEventListener('resize', scheduleSidebarLayoutBodyClassUpdate);
+        document.querySelectorAll('[data-sai-sidebar-panel]').forEach(node => node.removeAttribute('data-sai-sidebar-panel'));
+        document.querySelectorAll('[data-sai-sidebar-backdrop]').forEach(node => node.removeAttribute('data-sai-sidebar-backdrop'));
+        document.body?.classList.remove('sai-mm-sidebar-modal-open', 'sai-mm-image-modal-open', 'sai-mm-toolkit-modal-open', 'sai-mm-gen-settings-open', 'sai-mm-memories-open', 'sai-mm-nav-collapsed', 'sai-mm-any-center-modal-open');
     }
 
     // Watch sidebar element for width changes using ResizeObserver
@@ -13066,8 +12908,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     debugLog('[Stats DISPLAY] Timestamp as Date:', generationStats?.timestamp ? new Date(generationStats.timestamp).toISOString() : 'null');
                 }
                 debugLog('[Stats] Got stats from storage:', generationStats);
-                if (!hasVersionCounter && !generationStats && pendingMessageStats) generationStats = pendingMessageStats;
-                if (!hasVersionCounter && !generationStats && lastGenerationSettings) generationStats = lastGenerationSettings;
+                // Historical message stats must never inherit a different generation's settings.
+                // The direct insertion path handles live generation evidence.
                 debugLog('[Stats] Final stats:', generationStats);
                 
                 if (!generationStats) {

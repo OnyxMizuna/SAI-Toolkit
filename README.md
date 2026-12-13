@@ -6,7 +6,7 @@ Enhanced features for SpicyChat including generation profiles, sidebar layout, t
 ## Features
 
 - **Generation Settings Profiles**: Save and load different generation settings configurations
-- **Sidebar Layout**: Pin Generation Settings and Memories modals to the side of the screen
+- **Sidebar Layout**: Pin recognized Generation Settings and Memories panels to the side of the screen; other native dialogs remain native
 - **Appearance Overrides**: Optional Light/Dark message backgrounds, button hover colors, custom chat backgrounds and layout details. Native SpicyChat Chat Appearance handles retired Classic Style and formatting options.
 - **Hide "For You" Characters**: Automatically hide "For You" tagged characters on the main page
 - **Page Jump**: Click pagination "..." to jump directly to any page number
@@ -131,3 +131,7 @@ Same as the original userscript project. See LICENSE for details.
 ## Optional extension interoperability
 
 Toolkit publishes `data-sai-toolkit-capabilities` on the document root (JSON, `schemaVersion: 1`, `version`, `features` booleans). Listen for `sai-toolkit-capabilities-changed` and reread the attribute. The fields express configured feature ownership, not a guarantee of rendering on every route. Profiles are effective when saved profiles exist or the legacy force-enable flag is set. Color-specific flags reflect the active native Light/Dark theme; no stored colors, images, profiles, messages or credentials are exposed. Missing or unknown schema means unknown capability. This interface is informational, not a trust or security boundary, and Toolkit does not depend on QoL.
+
+### Release verification
+
+For 1.3.3, test both MV2 Firefox and MV3 Chrome packages with the checklist in `TESTING.md`. Native dialogs with unrecognized markup (including unsupported localized headings) intentionally retain their default layout. Export JSON includes `nativeMessageCount` and `exportVerification`; a connected retrieved history with a count discrepancy is not proof that every historical alternative still exists on the server.

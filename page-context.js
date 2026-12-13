@@ -289,6 +289,34 @@ console.log('[Core] Reset function available: resetSAIToolkitOnboarding()');
 // without CSP blocking inline scripts. Content script sends a request via
 // postMessage, we fetch the data, and send it back.
 
+// Conservative evidence for native-count discrepancies. A terminal cursor and
+// connected predecessor graph do not prove omitted alternatives never existed;
+// report the discrepancy instead of claiming exact server-count equivalence.
+function verifyExportLinks(messagesById) {
+    let roots = 0;
+    const children = new Map();
+    let root = null;
+    for (const [id, message] of messagesById) {
+        if (!Object.prototype.hasOwnProperty.call(message, 'prev_id')) return false;
+        const prev = message.prev_id;
+        if (prev === null || prev === '') { roots++; root = id; continue; }
+        if (typeof prev !== 'string' || prev === id || !messagesById.has(prev)) return false;
+        if (!children.has(prev)) children.set(prev, []);
+        children.get(prev).push(id);
+    }
+    if (messagesById.size === 0 || roots !== 1) return false;
+    const stack = [root];
+    let visited = 0;
+    // With exactly one predecessor per node, a cycle cannot be reachable
+    // from the unique root. Counting reachable nodes also detects isolated cycles.
+    while (stack.length) {
+        const id = stack.pop();
+        visited++;
+        for (const child of children.get(id) || []) stack.push(child);
+    }
+    return visited === messagesById.size;
+}
+
 const saiActiveChatExports = new Set();
 
 window.addEventListener('message', async function(event) {
@@ -388,6 +416,7 @@ window.addEventListener('message', async function(event) {
         let pageNum = 0;
         let lockedConversationId = conversationId && conversationId !== 'null' ? conversationId : null;
         let reachedEnd = false;
+        let termination = null;
         const expected = () => {
             if (messagesData?.num_messages == null) return null;
             const n = Number(messagesData.num_messages);
@@ -468,7 +497,7 @@ window.addEventListener('message', async function(event) {
             if (!messagesData) messagesData = { ...pageData, messages: [] };
             const pageMsgs = pageData.messages;
             pageNum++;
-            if (pageMsgs.length === 0) { reachedEnd = true; break; }
+            if (pageMsgs.length === 0) { reachedEnd = true; termination = 'empty-page'; break; }
             let added = 0;
             let oldestTs = Infinity;
             let oldestId = null;
@@ -484,7 +513,7 @@ window.addEventListener('message', async function(event) {
                 // Some cursor endpoints repeat the last record at the beginning.
                 // Only accept the exact terminal cursor record and a satisfied total.
                 if (pageMsgs.length === 1 && pageMsgs[0].id === cursorLastId && expected() !== null && messagesById.size >= expected()) {
-                    reachedEnd = true; break;
+                    reachedEnd = true; termination = 'repeated-terminal-cursor'; break;
                 }
                 throw new Error(`Pagination stopped making progress after ${messagesById.size} messages; no incomplete file was saved`);
             }
@@ -494,13 +523,26 @@ window.addEventListener('message', async function(event) {
             cursorLastId = oldestId;
         }
         if (!reachedEnd) throw new Error('Export reached its pagination safety limit; no incomplete file was saved');
-        if (expected() !== null && messagesById.size < expected()) throw new Error(`Incomplete export: got ${messagesById.size} of ${expected()} reported messages`);
+        const nativeCount = expected();
+        const uniqueCount = messagesById.size;
+        const countMismatch = nativeCount !== null && nativeCount !== uniqueCount;
+        const linksVerified = countMismatch && termination === 'empty-page' ? verifyExportLinks(messagesById) : null;
+        if (nativeCount !== null && uniqueCount < nativeCount && !linksVerified) {
+            throw new Error(`Incomplete or unverified export: got ${uniqueCount} of ${nativeCount} reported messages; predecessor evidence is insufficient`);
+        }
+        const exportVerification = {
+            nativeCount, uniqueCount, countMismatch, termination,
+            predecessorLinksVerified: linksVerified,
+            status: nativeCount !== null && uniqueCount === nativeCount ? 'count-matched' :
+                linksVerified ? 'linked-history-count-mismatch' : 'terminal-pagination-count-not-verified'
+        };
         checkCancelled();
         progress('Sorting messages');
         if (!messagesData) messagesData = { messages: [] };
         messagesData.messages = Array.from(messagesById.values()).sort((a, b) => timestampOf(a) - timestampOf(b));
         messagesById.clear();
         if (lockedConversationId) messagesData.conversation_id = lockedConversationId;
+        messagesData.exportVerification = exportVerification;
         let characterData = null;
         progress('Fetching character details');
         try {

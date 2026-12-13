@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.3.3",
+    "date": "December 13, 2026",
+    "features": [
+      "Sidebar Layout now pins only identified Generation Settings and Memories panels. Native image viewers, model selectors, attachment dialogs and unfamiliar dialogs keep their own layout. Narrow windows no longer hide native dialogs.",
+      "Generation stats now capture Story Mode Fetch responses and use each request’s own model and settings, instead of borrowing metadata from another generation.",
+      "Chat exports retain the native count separately from unique retrieved messages, report count discrepancies, and accept a lower count only with terminal pagination and connected predecessor evidence.",
+      "Invalid stored generation profiles no longer crash profile loading.",
+      "Includes the previous Story Mode numbering, regeneration identity, large-export progress/retry/cancel and read-only extension capability improvements contributed on November 26."
+    ]
+  },
+  {
     "version": "1.3.2",
     "date": "November 17, 2026",
     "features": [

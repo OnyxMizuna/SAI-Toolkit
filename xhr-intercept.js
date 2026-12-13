@@ -114,7 +114,14 @@
     }
     window.__SAI_STATS_INTERCEPTED__ = true;
     
-    let lastGenerationSettings = null;
+    function isGenerationPost(method, url) {
+        if (String(method || '').toUpperCase() !== 'POST') return false;
+        try {
+            const parsed = new URL(url, location.href);
+            return /(?:^|\.)(?:nd-api\.com|spicychat\.ai)$/i.test(parsed.hostname) &&
+                /\/(?:chat|story|story-chat)\/?$/i.test(parsed.pathname);
+        } catch (_) { return false; }
+    }
     let loadedMessageIds = [];
     // Memory optimization: Maximum message IDs to track (prevents unbounded growth)
     const MAX_LOADED_MESSAGE_IDS = 500;
@@ -394,7 +401,7 @@
         }
         
         // Model override: Force inference_model for POST /chat or /story requests
-        if (this._method === 'POST' && this._url && modelOverride !== null) {
+        if (isGenerationPost(this._method, this._url) && modelOverride !== null) {
             const urlLower = this._url.toLowerCase();
             if (urlLower.includes('/chat') || urlLower.includes('/story')) {
                 console.warn('[SAI Model Override XHR] Intercepted POST', this._url, '| modelOverride =', modelOverride);
@@ -417,8 +424,7 @@
 
         // POST /chat or /story-chat - new message generation
         // Story mode may use a different endpoint, so check for both
-        const isChatPost = this._method === 'POST' && this._url &&
-            (this._url.includes('/chat') || this._url.includes('/story'));
+        const isChatPost = isGenerationPost(this._method, this._url);
 
         // ------------------------------------------------------------------
         // MESSAGE RECOVERY: snapshot outgoing message text and watch for
@@ -474,26 +480,13 @@
             try {
                 const parsedBody = JSON.parse(body);
                 
-                if (parsedBody.inference_model && parsedBody.inference_settings) {
-                    debugLog('[Stats] Found inference settings in POST body');
-                    debugLog('[Stats] inference_model:', parsedBody.inference_model);
-                    debugLog('[Stats] inference_settings:', parsedBody.inference_settings);
-                    lastGenerationSettings = {
-                        model: parsedBody.inference_model,
-                        settings: parsedBody.inference_settings,
-                        timestamp: Date.now() // Track when this was captured
-                    };
-                    debugLog('[Stats] Stored lastGenerationSettings:', lastGenerationSettings);
-
-                    // Memory optimization: Clear settings if not used within 30 seconds
-                    const capturedTimestamp = lastGenerationSettings.timestamp;
-                    setTimeout(() => {
-                        if (lastGenerationSettings && lastGenerationSettings.timestamp === capturedTimestamp) {
-                            debugLog('[Stats] Clearing stale lastGenerationSettings (30s timeout)');
-                            lastGenerationSettings = null;
-                        }
-                    }, 30000);
-                    
+                // Bind request metadata to this response, not another in-flight
+                // generation or a 30-second global timer.
+                const requestGeneration = {
+                    model: parsedBody.inference_model || null,
+                    settings: parsedBody.inference_settings || null
+                };
+                {
                     // Capture the POST send timestamp for user message
                     const userMessageTimestamp = Date.now();
 
@@ -507,10 +500,12 @@
                     const altMessageIdFromRequest = parsedBody.alt_message_id || null;
 
                     // Listen for the response
-                    this.addEventListener('load', function() {
+                    const generationXHR = this;
+                    const onGenerationLoad = function() {
                         debugLog('[Stats] POST response received');
                         try {
-                            const response = JSON.parse(this.responseText);
+                            if (this.status < 200 || this.status >= 300) return;
+                            const response = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
                             debugLog('[Stats] POST response structure - top-level keys:', Object.keys(response));
                             
                             // Handle bot message (response.message)
@@ -538,15 +533,15 @@
                                 debugLog('[Stats XHR] Raw response.message.createdAt:', response.message.createdAt);
                                 debugLog('[Stats XHR] Extracted createdAt value:', createdAt);
                                 debugLog('[Stats XHR] createdAt type:', typeof createdAt);
-                                debugLog('[Stats XHR] createdAt as Date:', new Date(createdAt).toISOString());
+                                debugLog('[Stats XHR] createdAt as Date:', createdAt);
                                 debugLog('[Stats XHR] Is regeneration:', isAlternative, '(always false at POST time - see comment above)');
                                 debugLog('[Stats XHR] Previous message ID:', prevId);
                                 debugLog('[Stats XHR] =======================================');
                                 
                                 // Extract model info - use response.engine first (actual model used)
-                                // Fall back to lastGenerationSettings (requested model)
+                                // Fall back to this request’s requested model
                                 const responseModel = response.engine || null;
-                                const requestModel = lastGenerationSettings?.model || null;
+                                const requestModel = requestGeneration.model;
                                 
                                 // Build model display string
                                 let modelDisplay;
@@ -564,23 +559,27 @@
                             debugLog('[Stats XHR] About to postMessage with createdAt:', createdAt);
                                 
                                 // Extract content length for short response detection
-                                const responseContent = response.message.content || '';
-                                debugLog('[Stats XHR] Response content length:', responseContent.length);
+                                const responseContent = response.message.content;
+                                debugLog('[Stats XHR] Response content length:', typeof responseContent === 'string' ? responseContent.length : null);
                                 
+                                if (typeof parsedBody.message === 'string' && parsedBody.message.trim() && !isRegenerationRequested && !altMessageIdFromRequest) {
+                                    window.postMessage({ type: 'SAI_USER_MESSAGE_SENT', timestamp: userMessageTimestamp, conversationId }, '*');
+                                }
                                 // Send to content script
                                 window.postMessage({
                                     type: 'SAI_NEW_MESSAGE',
                                     messageId: messageId,
                                     conversationId: conversationId,
                                     model: modelDisplay,
-                                    settings: lastGenerationSettings?.settings || null,
+                                    settings: requestGeneration.settings,
                                     createdAt: createdAt,
                                     role: 'bot',
                                     isAlternative: isAlternative,
                                     isRegenerationRequested: isRegenerationRequested,
                                     altMessageId: altMessageIdFromRequest,
                                     prevId: prevId,
-                                    responseContentLength: responseContent.length,
+                                    userMessageSentAt: typeof parsedBody.message === 'string' && parsedBody.message.trim() && !isRegenerationRequested && !altMessageIdFromRequest ? userMessageTimestamp : null,
+                                    responseContentLength: typeof responseContent === 'string' ? responseContent.length : null,
                                     responseEngine: responseModel
                                 }, '*');
                                 
@@ -591,19 +590,12 @@
                                 }
                             }
                             
-                            // Send notification for user message using captured timestamp
-                            // Note: User message ID is not returned in the response, so we send
-                            // a notification to the content script to detect it via DOM observation
-                            debugLog('[Stats] Sending SAI_USER_MESSAGE_SENT with timestamp:', userMessageTimestamp);
-                            window.postMessage({
-                                type: 'SAI_USER_MESSAGE_SENT',
-                                timestamp: userMessageTimestamp,
-                                conversationId: response.conversation_id || response.chat_id || null
-                            }, '*');
                         } catch (e) {
                             console.error('[Stats] Error parsing chat response:', e);
                         }
-                    });
+                    };
+                    generationXHR.addEventListener('load', onGenerationLoad, { once: true });
+                    generationXHR.addEventListener('loadend', () => generationXHR.removeEventListener('load', onGenerationLoad), { once: true });
                 }
             } catch (e) {
                 console.error('[Stats] Error parsing chat body:', e);
@@ -649,7 +641,7 @@
         
         // Model override: Force inference_model for POST /chat or /story requests (fetch version)
         const urlString = typeof url === 'string' ? url : url?.toString();
-        if (options && options.method === 'POST' && urlString && modelOverride !== null) {
+        if (isGenerationPost(options?.method, urlString) && modelOverride !== null) {
             const urlLower = urlString.toLowerCase();
             if (urlLower.includes('/chat') || urlLower.includes('/story')) {
                 console.warn('[SAI Model Override FETCH] Intercepted POST', urlString, '| modelOverride =', modelOverride);
@@ -702,9 +694,16 @@
         let altMessageIdFromRequest = null;
 
         // POST /chat or /story via fetch
-        const isFetchChatPost = url && typeof url === 'string' &&
-            (url.includes('/chat') || url.includes('/story')) &&
-            options && options.method === 'POST';
+        const isFetchChatPost = isGenerationPost(options?.method || (url instanceof Request ? url.method : 'GET'), url instanceof Request ? url.url : url);
+        let requestGeneration = { model: null, settings: null };
+        let hasUserMessage = false;
+        let requestBody = null;
+        if (isFetchChatPost) {
+            try {
+                if (typeof options?.body === 'string') requestBody = JSON.parse(options.body);
+                else if (url instanceof Request && options?.body == null) requestBody = await url.clone().json();
+            } catch (_) { /* Never consume or alter the original request body. */ }
+        }
 
         // Message Recovery snapshot (fetch path) — see XHR path for the full
         // rationale. We hold the snapshot in this closure and only persist it
@@ -712,8 +711,8 @@
         let recoverySnapshot = null;
         if (isFetchChatPost && messageRecoveryEnabled) {
             try {
-                if (options && typeof options.body === 'string') {
-                    const parsedForRecovery = JSON.parse(options.body);
+                if (requestBody) {
+                    const parsedForRecovery = requestBody;
                     if (typeof parsedForRecovery.message === 'string' && parsedForRecovery.message.trim()) {
                         recoverySnapshot = {
                             message: parsedForRecovery.message,
@@ -732,34 +731,15 @@
         }
 
         if (isFetchChatPost) {
-            debugLog('[Stats] Intercepted POST to chat/story via fetch:', url);
             userMessageTimestamp = Date.now();
-            try {
-                const body = JSON.parse(options.body);
-                isRegenerationRequested = body.continue_chat === true;
-                altMessageIdFromRequest = body.alt_message_id || null;
-                if (body.inference_model && body.inference_settings) {
-                    debugLog('[Stats] Found inference settings in fetch body');
-                    lastGenerationSettings = {
-                        model: body.inference_model,
-                        settings: body.inference_settings,
-                        timestamp: Date.now() // Track when this was captured
-                    };
-
-                    // Memory optimization: Clear settings if not used within 30 seconds
-                    const capturedTimestamp = lastGenerationSettings.timestamp;
-                    setTimeout(() => {
-                        if (lastGenerationSettings && lastGenerationSettings.timestamp === capturedTimestamp) {
-                            debugLog('[Stats] Clearing stale lastGenerationSettings (30s timeout)');
-                            lastGenerationSettings = null;
-                        }
-                    }, 30000);
-                }
-            } catch (e) {
-                console.error('[Stats] Error parsing fetch body:', e);
+            if (requestBody) {
+                isRegenerationRequested = requestBody.continue_chat === true;
+                altMessageIdFromRequest = requestBody.alt_message_id || null;
+                hasUserMessage = typeof requestBody.message === 'string' && !!requestBody.message.trim();
+                requestGeneration = { model: requestBody.inference_model || null, settings: requestBody.inference_settings || null };
             }
         }
-        
+
         // Call original fetch
         // Wrapped to detect message-send failures for the recovery feature:
         //   - originalFetch throws (network error, CORS error, abort)
@@ -782,23 +762,22 @@
 
         // Intercept GET /v2/characters/{id} - character details for page title
         // Try multiple patterns to catch the actual endpoint
-        const fetchUrlString = typeof url === 'string' ? url : url?.toString();
+        const fetchUrlString = url instanceof Request ? url.url : (typeof url === 'string' ? url : url?.toString());
         debugLog('[ChatTitle FETCH DEBUG] Checking URL:', fetchUrlString);
         
         // Pattern 1: /v2/characters/{uuid}
-        const v2Pattern = /\/v2\/characters\/[a-f0-9-]+/;
+        const v2Pattern = /\/v2\/characters\/[a-f0-9-]+(?:[?#].*)?$/i;
         // Pattern 2: /characters/{uuid} (without v2)
         const v1Pattern = /\/characters\/[a-f0-9-]+$/;
         // Pattern 3: Any characters endpoint
-        const anyCharPattern = /\/characters\/[a-f0-9-]+/;
+        const anyCharPattern = /\/characters\/[a-f0-9-]+(?:[?#].*)?$/i;
         
         if (fetchUrlString && (v2Pattern.test(fetchUrlString) || v1Pattern.test(fetchUrlString) || anyCharPattern.test(fetchUrlString)) && (!options || !options.method || options.method === 'GET')) {
             debugLog('[ChatTitle FETCH] ========== CHARACTER API MATCHED ==========');
             debugLog('[ChatTitle FETCH] URL:', fetchUrlString);
             debugLog('[ChatTitle FETCH] Matched pattern:', v2Pattern.test(fetchUrlString) ? 'v2' : v1Pattern.test(fetchUrlString) ? 'v1' : 'any');
-            const clonedResponse = response.clone();
             try {
-                const data = await clonedResponse.json();
+                const data = await response.clone().json();
                 debugLog('[ChatTitle FETCH] Response keys:', Object.keys(data));
                 debugLog('[ChatTitle FETCH] Character name:', data.name);
                 if (data.name) {
@@ -820,10 +799,9 @@
         }
         
         // Check response for message ID
-        if (url && typeof url === 'string' && url.includes('/chat')) {
-            const clonedResponse = response.clone();
+        if (isFetchChatPost && response.ok) {
             try {
-                const data = await clonedResponse.json();
+                const data = await response.clone().json();
                 
                 if (data.message && data.message.id) {
                     const messageId = data.message.id;
@@ -840,9 +818,9 @@
                     debugLog('[Stats FETCH] Previous message ID:', prevId);
                     
                     // Extract model info - use response.engine first (actual model used)
-                    // Fall back to lastGenerationSettings (requested model)
+                    // Fall back to this request’s requested model
                     const responseModel = data.engine || null;
-                    const requestModel = lastGenerationSettings?.model || null;
+                    const requestModel = requestGeneration.model;
                     
                     // Build model display string
                     let modelDisplay;
@@ -856,12 +834,15 @@
                         modelDisplay = null;
                     }
                     
-                    // Get settings from lastGenerationSettings if available
-                    const settings = lastGenerationSettings?.settings || null;
+                    // Get settings from this request if available
+                    const settings = requestGeneration.settings;
                     
                     debugLog('[Stats] Got message ID from fetch response:', messageId, 'conversation:', conversationId);
                     debugLog('[Stats] Request model:', requestModel, 'Response model:', responseModel, 'Display:', modelDisplay);
                     
+                    if (hasUserMessage && !isRegenerationRequested && !altMessageIdFromRequest) {
+                        window.postMessage({ type: 'SAI_USER_MESSAGE_SENT', timestamp: userMessageTimestamp, conversationId }, '*');
+                    }
                     // Send to content script - even if we don't have full settings, send what we have
                     // This ensures the message timestamp is captured
                     window.postMessage({
@@ -875,18 +856,11 @@
                         isAlternative: isAlternative,
                         isRegenerationRequested: isRegenerationRequested,
                         altMessageId: altMessageIdFromRequest,
-                        prevId: prevId
+                        prevId: prevId,
+                        userMessageSentAt: hasUserMessage && !isRegenerationRequested && !altMessageIdFromRequest ? userMessageTimestamp : null,
+                        responseContentLength: typeof data.message.content === 'string' ? data.message.content.length : null,
+                        responseEngine: responseModel
                     }, '*');
-                    
-                    // Send user message notification
-                    if (userMessageTimestamp) {
-                        debugLog('[Stats] Sending SAI_USER_MESSAGE_SENT with timestamp:', userMessageTimestamp);
-                        window.postMessage({
-                            type: 'SAI_USER_MESSAGE_SENT',
-                            timestamp: userMessageTimestamp,
-                            conversationId: conversationId
-                        }, '*');
-                    }
                     
                     // Update local tracking with size limit
                     loadedMessageIds.push(messageId);

@@ -443,3 +443,16 @@ The **iOS**-marked steps above, gathered for a phone-only run:
 - [ ] Toolkit capability attribute appears without QoL, reports actual installed version and independent feature flags, updates after settings changes/import/restore and theme changes, contains no sensitive values. Test both extension initialization orders and older/absent Toolkit.
 - [ ] Test both extensions' overlapping UI features independently and together, including recovery/auto-retry and native Rulebook/Lorebook attachment. Confirm no duplicate sends, no broken streaming, no stale CSS, and retained QoL-only features.
 - [ ] Preserve v1.3.2 Orion background holding/reconnect, Drive and bridge tests above. Firefox alternate manifest must have identical resources to main Firefox manifest.
+
+## 13. v1.3.3 release candidate — native dialog and export regressions
+
+- [ ] Sidebar enabled, open Generation Settings and Memories individually and together; verify scrolling, close controls, native visibility, backdrop and split panel layout.
+- [ ] With each panel open, open a generated image, gallery, model selector, Attach Rulebook, Attach Lorebook, and a confirmation dialog. Verify native layout, width, backdrop, navigation, buttons and restoration after closing. Unknown or localized dialogs must remain native.
+- [ ] Narrow window and SPA navigation to editors: no hidden native modals; toggling Sidebar Layout off removes all owned markers and gutters.
+- [ ] Reopen Toolkit settings repeatedly with Sidebar Layout enabled; the Shadow DOM backdrop suspends the pinned panels only while open.
+- [ ] GitHub #3: reproduce using a new public bot conversation, select a public Rulebook before the first prompt, send once, then verify attachment after response and reload. Compare Toolkit off, Sidebar Layout off/on, QoL off/on. Do not change attachment APIs without evidence.
+- [ ] Generate through both Fetch and XHR in Chat and Story Mode. Overlap two requests with distinct models/settings and a response after 30 seconds; verify correct historical attribution. Check failed sends, user timestamps, continuation, regeneration and no image-request statistics.
+- [ ] Export a real 116k+ chat in JSON and HTML; compare unique IDs, alternatives, native count, predecessor links, duration and memory use. Count discrepancy must be explicit; missing links or stalled pagination must not silently save a short export. Verify retry, cancel and navigation.
+- [ ] Import a malformed profiles value in a disposable test profile; open generation controls without crash and verify original value is not automatically overwritten.
+- [ ] Verify the v1 capability interface and coexistence with the latest QoL in both initialization orders. Test overlapping styling, stats, profiles, failure recovery and network interception.
+- [ ] Repeat Orion/iOS background suspension and Drive backup/restore checks before store submission. Persistent export checkpoints are not implemented in this candidate.
