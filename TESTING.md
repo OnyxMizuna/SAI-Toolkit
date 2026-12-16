@@ -150,6 +150,45 @@ Don't let it drift from what the extension actually does.
   - [ ] Regenerate a bot message a few times, then flip between versions with
         `<` `>` while a new response is still loading: each version shows one
         stats block, none duplicated, none missing
+  - [ ] Regenerate a reply, then **type and send** a new message (that POST
+        carries `alt_message_id` but is not a regen). Repeat a few times, then
+        send several more normal messages: every new reply keeps its stats,
+        your messages keep their timestamps, and the console's "Found message
+        wrappers" count matches "Total messages in combined index map" (real
+        bug — each such send dropped 2 map entries, so stats for the newest
+        messages stopped resolving)
+  - [ ] Send several fresh messages in a row: each new reply gets its stats
+        on **that** reply within a second (not on an older message), and the
+        console shows "Using newest bot wrapper for new reply" rather than
+        four "Attempt N failed" retries
+  - [ ] Misalignment is fail-safe: if "Found message wrappers" ever exceeds
+        "Total messages in combined index map", the oldest wrappers show no
+        stats rather than another message's stats, and the newest still match
+        (look for "Index map role mismatch" lines instead of wrong timestamps)
+  - [ ] No message ever shows two stats blocks, and the same stats never
+        appear on two different messages
+  - [ ] Regenerate a reply and switch versions: each version shows its own
+        stats; with nothing switching, existing stats on a versioned (`2/3`)
+        message stay put across new messages instead of disappearing
+  - [ ] Switch chats (or go back to the character's chat list and open
+        another conversation) while a reply is still generating: the reply's
+        stats are saved, but none appear on the other chat's messages; going
+        back shows them on the right message
+  - [ ] Scroll up to load older messages while a reply is generating: after
+        the load, the new reply and your message still show their stats and
+        timestamp (a `2/2` regen keeps its stats too)
+  - [ ] Story Mode: continue twice quickly, and with a reply that opens with
+        the same words as the previous one: each reply's stats land on that
+        reply or nowhere, never on the previous reply
+  - [ ] Chat Mode **continue** (empty send / "continue" button) several times
+        in a row, then regenerate one reply and send a normal message: each
+        continued reply is its own message with its own stats, and "Found
+        message wrappers" still matches the index map count (a continue posts
+        `continue_chat:true` with no `prev_id`; a regenerate posts it with
+        `prev_id`. Continues used to be treated as regenerations and dropped
+        from the map)
+  - [ ] Turn "Show Generation Stats" off, send a message, turn it back on:
+        Auto Story is not left waiting on "generation stats to catch up"
   - [ ] **Automatic recovery (all browsers)** — on page load and every time the
         tab returns to the foreground, the console logs "Background health:
         alive (…)". On Orion after switching apps, either it logs

@@ -1,5 +1,15 @@
 [
   {
+    "version": "1.3.5",
+    "date": "December 16, 2026 (Hotfix)",
+    "features": [
+      "Fixed Generation Statistics stopping partway through a chat: typing a new message right after regenerating a reply, or using Continue in Chat Mode, made the extension lose track of which stats belong to which message, so newer messages showed no stats or another message's stats",
+      "Stats now land on the right message more reliably while a reply is still loading, after switching chats mid-generation, and after loading older messages; when the extension can't tell which message is which, it now shows no stats rather than the wrong ones",
+      "No more duplicate stats blocks, and stats on regenerated (2/3) messages no longer disappear or follow the wrong version when you switch between versions",
+      "A reply that finishes after you've left its chat still has its stats saved, and turning Generation Stats off no longer leaves Auto Story waiting"
+    ]
+  },
+  {
     "version": "1.3.4",
     "date": "December 13, 2026",
     "features": [

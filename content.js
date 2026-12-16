@@ -2495,6 +2495,36 @@ button[data-testid="ContextCapIndicator-Button"] {
     // background IndexedDB store and accessed via SAI_STATS_* messages (sendStatsMessage).
     let loadedMessageIds = []; // Store message IDs from GET /messages response
     let messageIdToIndexMap = {}; // Map bot message IDs to their order in the conversation
+    // Ids the direct insert assigned to wrappers by fallback: wrapper -> {id, fingerprint}.
+    const syntheticWrapperIds = new WeakMap();
+    // When each message wrapper first appeared (Date.now()); 0 for wrappers
+    // already present at startup. Evidence that a wrapper is a new reply.
+    const wrapperFirstSeen = new WeakMap();
+    // [time, wrapper count] each time wrappers were added. Removals aren't
+    // logged, so a lookup can only read high, never low (stricter, not looser).
+    const wrapperCountLog = [];
+    function wrapperCountAt(time) {
+        let count = null;
+        for (const [t, c] of wrapperCountLog) { if (t <= time) count = c; else break; }
+        return count;
+    }
+    // Bumped whenever messageIdToIndexMap is rebuilt (not appended to), so a scan
+    // that awaited across a rebuild knows its indices are stale.
+    let historyGeneration = 0;
+    // location.pathname when the index map was last rebuilt. On routes with no
+    // conversation id in the URL it is the only link between map and page.
+    let historyRoutePath = null;
+    // The conversation whose history the index map and version groups hold.
+    // Set only when they are rebuilt, unlike currentConversationId, which a
+    // live reply also updates before its chat's history has arrived.
+    let historyConversationId = null;
+
+    // True when the index map / version groups belong to the thread on screen.
+    function historyMatchesView() {
+        const route = getCurrentConversationId();
+        if (route) return sameConversationId(route, historyConversationId);
+        return !!historyRoutePath && window.location.pathname === historyRoutePath;
+    }
     let saiHistoryWindow = null; // in-memory metadata only, scoped to current conversation
     // Separate from messageIdToIndexMap on purpose: that map's keys are
     // window-relative 0-based positions (GET /messages is windowed to
@@ -2535,6 +2565,27 @@ button[data-testid="ContextCapIndicator-Button"] {
     // Track how many new messages are pending insertion (used to skip newest messages in processMessagesForStats)
     // This prevents race conditions where processMessagesForStats runs before insertStatsForRegeneratedMessage
     let pendingNewMessageCount = 0;
+    // Pending direct inserts, by message id. pendingNewMessageCount mirrors its
+    // size: each job is released exactly once however it ends, so a stale retry
+    // from another chat (or a repeat decrement) can't miscount the current one.
+    const pendingNewMessages = new Set();
+    // Ids whose direct insert was started (it then owns the pending release).
+    const directInsertStarted = new Set();
+    // The subset that open a new position. Only these can put the map ahead of
+    // the page; a regeneration replaces an existing position.
+    const pendingAppends = new Set();
+    function addPendingMessage(id, append = true) {
+        if (!pendingNewMessages.has(id) && append) pendingAppends.add(id);
+        pendingNewMessages.add(id); pendingNewMessageCount = pendingNewMessages.size;
+    }
+    function releasePendingMessage(id) {
+        const wasAppend = pendingAppends.delete(id);
+        pendingNewMessages.delete(id); directInsertStarted.delete(id); pendingNewMessageCount = pendingNewMessages.size;
+        // Scans that ran while this append was pending skipped positional
+        // placement (e.g. the user's timestamp): run one now that it's clear.
+        if (wasAppend && pendingAppends.size === 0) setTimeout(() => { void processMessagesForStats(false); }, 50);
+    }
+    function clearPendingMessages() { pendingNewMessages.clear(); pendingAppends.clear(); directInsertStarted.clear(); pendingNewMessageCount = 0; }
 
     // Helper function to detect if we're in Story Mode
     // Supports localized URLs: /story/ or /{language}/story/
@@ -2890,6 +2941,9 @@ button[data-testid="ContextCapIndicator-Button"] {
         sortedIds.forEach((id, index) => {
             messageIdToIndexMap[index] = id;
         });
+        historyGeneration++; // indices rewritten in place
+        historyRoutePath = window.location.pathname;
+        historyConversationId = currentConversationId || getCurrentConversationId();
 
         debugLog('[Stats] Built index map from storage:', Object.keys(messageIdToIndexMap).length, 'messages');
     }
@@ -3096,7 +3150,7 @@ button[data-testid="ContextCapIndicator-Button"] {
     // Keyed by messageId in the background IndexedDB store; characterId rides on the
     // record for the by_character index. explicitConversationId is retained for
     // call-site compatibility but ignored — conversationId is no longer part of the model.
-    async function storeStatsForMessage(messageId, stats, explicitConversationId = null) {
+    async function storeStatsForMessage(messageId, stats, explicitConversationId = null, explicitCharacterId = null) {
         // Never store user-role messages — timestamps come from messageTimestamps map
         if (stats.role === 'user') return;
 
@@ -3112,7 +3166,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             || stats.top_k != null;
         if (!hasData) return;
 
-        const characterId = getCurrentCharacterId();
+        const characterId = explicitCharacterId || getCurrentCharacterId();
         if (!characterId) {
             debugLog('[Stats] Warning: Missing character ID - cannot store stats');
             return;
@@ -3451,11 +3505,19 @@ button[data-testid="ContextCapIndicator-Button"] {
             if (!routeCharacter || (characterId && routeCharacter.toLowerCase() !== characterId.toLowerCase()) ||
                 (explicitRouteId && conversationId && explicitRouteId.toLowerCase() !== conversationId.toLowerCase())) return;
             if (!Array.isArray(botMessages) || !Array.isArray(userMessages)) return;
+            // On a route without a conversation id the id can't be checked, so a
+            // late response requested from another page (the previous chat) is
+            // dropped rather than allowed to replace this thread's history.
+            const requestPagePath = event.data.requestPagePath;
+            if (!explicitRouteId && requestPagePath && requestPagePath !== window.location.pathname) {
+                debugLog('[Stats] Ignoring history requested from another page:', requestPagePath);
+                return;
+            }
             const freshBotMessages = botMessages;
             // Preserve the newest history window when older pages arrive. Only merge a
             // page linked to a cursor already in this conversation's native window.
             if (olderPage) {
-                if (!saiHistoryWindow || saiHistoryWindow.id !== conversationId || !cursor ||
+                if (!saiHistoryWindow || !sameConversationId(saiHistoryWindow.id, conversationId) || !cursor ||
                     !saiHistoryWindow.rows.has(cursor)) return;
                 for (const row of botMessages) saiHistoryWindow.rows.set(row.id, {...row, bot:true});
                 for (const row of userMessages) saiHistoryWindow.rows.set(row.id, {...row, bot:false});
@@ -3469,10 +3531,10 @@ button[data-testid="ContextCapIndicator-Button"] {
                     ...botMessages.map(row=>[row.id,{...row,bot:true}]),
                     ...userMessages.map(row=>[row.id,{...row,bot:false}])])};
             }
-            if (conversationId !== currentConversationId) {
+            if (!sameConversationId(conversationId, currentConversationId)) {
                 statsInsertedForMessageIds.clear();
                 statsInsertionInProgress.clear();
-                pendingNewMessageCount = 0;
+                clearPendingMessages();
             }
             botMessageIds.clear();
             for (const msg of botMessages) botMessageIds.add(msg.id);
@@ -3622,6 +3684,13 @@ button[data-testid="ContextCapIndicator-Button"] {
             
             // Build combined index map, handling alternative groups
             messageIdToIndexMap = {};
+            historyGeneration++;
+            // Path ownership (used on routes without a conversation id) only when
+            // the page that requested this history is still the one on screen; a
+            // late response from the previous chat must not claim the new path.
+            historyRoutePath = requestPagePath && requestPagePath !== window.location.pathname
+                ? null : window.location.pathname;
+            historyConversationId = conversationId;
             userMessageIdToIndexMap = {}; // Keep for backwards compatibility but also populate combined
             const countedAlternativeGroups = new Set();
             let combinedIndex = 0;
@@ -3706,7 +3775,8 @@ button[data-testid="ContextCapIndicator-Button"] {
 
                     // Check if stats already exist in storage (to preserve POST data)
                     const existingStats = await getStatsForMessage(msg.id);
-                    if (getCurrentCharacterId() !== routeCharacter || (getCurrentConversationId() && getCurrentConversationId() !== conversationId)) break;
+                    if (String(getCurrentCharacterId() || '').toLowerCase() !== String(routeCharacter || '').toLowerCase() ||
+                        (getCurrentConversationId() && !sameConversationId(getCurrentConversationId(), conversationId))) break;
                     
                     debugLog('[Stats MESSAGES_LOADED] Processing message:', msg.id.substring(0, 8));
                     debugLog('[Stats MESSAGES_LOADED] Message createdAt:', msg.createdAt);
@@ -3788,10 +3858,29 @@ button[data-testid="ContextCapIndicator-Button"] {
         if (event.data.type === 'SAI_NEW_MESSAGE') {
             debugLog('[Stats] Received SAI_NEW_MESSAGE from page context');
             statsFailedForWrappers = new WeakSet();
-            const { messageId, conversationId, model, settings, createdAt, role, isAlternative, isRegenerationRequested, altMessageId, prevId, responseContentLength, responseEngine, userMessageSentAt, characterId } = event.data;
+            const handlerStartedAt = Date.now();
+            const handlerGeneration = historyGeneration;
+            const handlerRoutePath = window.location.pathname;
+            const { messageId, conversationId, model, settings, createdAt, role, isAlternative, isRegenerationRequested, altMessageId, prevId, responseContentLength, responseEngine, userMessageSentAt, characterId, responseFingerprint, requestSentAt } = event.data;
             const activeCharacter = getCurrentCharacterId();
             const activeConversation = getCurrentConversationId();
-            if (!activeCharacter || (characterId && characterId !== activeCharacter) || (activeConversation && conversationId && activeConversation !== conversationId)) return;
+            // Ids compare case-insensitively (the URL and the API may differ in case).
+            // On a route without a conversation id, the loaded history names the
+            // thread on screen; a late reply from another of this character's
+            // chats must not touch it.
+            const otherThread = activeConversation ? (conversationId && !sameConversationId(activeConversation, conversationId))
+                : (conversationId && historyConversationId && !sameConversationId(historyConversationId, conversationId));
+            if (!activeCharacter || (characterId && String(characterId).toLowerCase() !== activeCharacter.toLowerCase()) || otherThread) {
+                // The user left that chat before the reply arrived. Its stats exist
+                // only in this response, so save them under the chat they belong
+                // to; just skip all live work for the page now on screen.
+                // storeStatsForMessage drops records with no generation data itself.
+                if (messageId && (characterId || activeCharacter) && role !== 'user') {
+                    void storeStatsForMessage(messageId, { role: role || 'bot', model, settings }, conversationId, characterId || activeCharacter)
+                        .catch(error => debugLog('[Stats] Off-screen save failed:', error?.message));
+                }
+                return;
+            }
             
             debugLog('[Stats CONTENT] ========== RECEIVED SAI_NEW_MESSAGE ==========');
             debugLog('[Stats CONTENT] Message ID:', messageId);
@@ -3808,6 +3897,21 @@ button[data-testid="ContextCapIndicator-Button"] {
             // Store/update the conversation ID
             if (conversationId) {
                 currentConversationId = conversationId;
+            }
+
+            // A regeneration replaces a position: alt_message_id (both modes), or
+            // continue_chat in Chat Mode (in Story Mode it's a continue, which
+            // appends). Decided once; both pending registrations use it.
+            const opensPosition = !altMessageId && !(isRegenerationRequested && !isStoryMode());
+
+            // The reply may be on the page before it's in the index map (the save
+            // below awaits storage first). Mark it pending now so tail alignment
+            // waits instead of handing it the previous message's id. The direct
+            // insert releases it; if this handler ends without starting one, the
+            // timer does.
+            if (messageId && role !== 'user') {
+                addPendingMessage(messageId, opensPosition);
+                setTimeout(() => { if (!directInsertStarted.has(messageId)) releasePendingMessage(messageId); }, 10000);
             }
             
             // ALWAYS store the timestamp in messageTimestamps (source of truth)
@@ -3924,6 +4028,16 @@ button[data-testid="ContextCapIndicator-Button"] {
                 
                 debugLog('[Stats] Stored stats for new message:', messageId);
 
+                // The storage awaits above give the user time to open another chat.
+                // The stats are saved either way; only touch this page's live state
+                // (index map, history window, direct insert) if it is still the
+                // chat this message belongs to.
+                if (!liveStateBelongsTo(activeCharacter, activeConversation || conversationId, handlerRoutePath)) {
+                    releasePendingMessage(messageId);
+                    debugLog('[Stats] Chat changed during save, skipping live bookkeeping for:', messageId);
+                    return;
+                }
+
                 // If this is a bot message and we have prevId, store the user message too
                 // The prevId is the user message ID, and we have its timestamp from SAI_USER_MESSAGE_SENT
                 //
@@ -3961,12 +4075,94 @@ button[data-testid="ContextCapIndicator-Button"] {
                     botMessageIds.add(messageId);
                     debugLog('[Stats] Bot message - will insert stats directly via insertStatsForRegeneratedMessage');
                     // Increment pending count - this tells processMessagesForStats to skip the newest messages
-                    pendingNewMessageCount++;
+                    addPendingMessage(messageId, opensPosition);
                     debugLog('[Stats] Incremented pendingNewMessageCount to:', pendingNewMessageCount);
                     // Insert stats with retries - use a single call with built-in retry logic
                     // This prevents race conditions when browser throttles background tab timers
                     // NOTE: insertStatsForRegeneratedMessage will add messageId to statsInsertionInProgress
-                    insertStatsWithRetry(messageId, model, settings, createdAt);
+                    //
+                    // newestFallback: this reply opens a new position at the bottom of
+                    // the chat (a fresh Chat Mode reply, or a Story Mode continue with
+                    // no sibling versions), so the newest bot wrapper may be used when
+                    // the page carries no message IDs. Never for a regeneration, which
+                    // replaces an existing position.
+                    const replyVersionGroup = prevId && alternativeMessageGroups[prevId];
+                    const replySharesPosition = (Array.isArray(replyVersionGroup) && replyVersionGroup.some(entry => entry.id !== messageId)) ||
+                        (prevId && (prevIdToMessageIds[prevId] || []).some(id => id !== messageId));
+                    // altMessageId only arrives for empty (regeneration) requests, so in
+                    // either mode it names a position being replaced, even when the
+                    // sibling it replaces never reached our state.
+                    const newestFallback = !altMessageId && (!isRegenerationDetected || isStoryMode()) && !replySharesPosition;
+                    // Pin the work to this chat: retries must not write into another
+                    // chat the user navigated to while storage was being read.
+                    directInsertStarted.add(messageId);
+                    insertStatsWithRetry(messageId, model, settings, createdAt, 1, {
+                        newestFallback,
+                        fingerprint: responseFingerprint || null,
+                        requestSentAt: Number.isFinite(requestSentAt) ? requestSentAt : null,
+                        receivedAt: handlerStartedAt,
+                        routePath: handlerRoutePath,
+                        conversationId: activeConversation || conversationId || null,
+                        characterId: activeCharacter
+                    });
+
+                    // Record this turn in the in-memory history window too. Loading
+                    // older history (olderPage) rebuilds the index map and version
+                    // groups from that window; without these rows the rebuild would
+                    // drop every message sent since the last GET /messages.
+                    const historyId = activeConversation || conversationId || currentConversationId;
+                    if (saiHistoryWindow && sameConversationId(saiHistoryWindow.id, historyId)) {
+                        // Same normalization as GET rows (emitHistory): epoch ms number,
+                        // numeric string, or ISO string.
+                        const botTime = typeof createdAt === 'number' ? createdAt
+                            : typeof createdAt === 'string' && createdAt.trim()
+                                ? (Number.isFinite(Number(createdAt)) ? Number(createdAt) : Date.parse(createdAt)) : NaN;
+                        if (prevId && Number.isFinite(userMessageSentAt) && !isRegenerationDetected && !isStoryMode() &&
+                            !botMessageIds.has(prevId) && !saiHistoryWindow.rows.has(prevId)) {
+                            // The client clock can differ from the server's either way.
+                            // Order matters more than the exact value here (rebuilds sort
+                            // by it): keep the user's message strictly after everything
+                            // already in the window and before its reply.
+                            let latest = -Infinity;
+                            for (const row of saiHistoryWindow.rows.values()) if (Number.isFinite(row.createdAt) && row.createdAt > latest) latest = row.createdAt;
+                            let userTime = userMessageSentAt;
+                            if (Number.isFinite(latest)) userTime = Math.max(userTime, latest + 1);
+                            if (Number.isFinite(botTime)) userTime = Math.min(userTime, botTime - 1);
+                            if (Number.isFinite(latest) && Number.isFinite(botTime) && userTime <= latest) userTime = (latest + botTime) / 2;
+                            saiHistoryWindow.rows.set(prevId, { id: prevId, createdAt: userTime, bot: false });
+                            if (Number.isFinite(saiHistoryWindow.total)) saiHistoryWindow.total++;
+                        }
+                        if (!saiHistoryWindow.rows.has(messageId)) {
+                            // A regeneration is another version of an existing position.
+                            const alternative = !newestFallback && (isAlternative || isRegenerationDetected);
+                            saiHistoryWindow.rows.set(messageId, {
+                                id: messageId, createdAt: Number.isFinite(botTime) ? botTime : Date.now(),
+                                inference_model: null, inference_settings: null,
+                                is_alternative: alternative, prev_id: prevId || null, bot: true
+                            });
+                            if (!alternative && Number.isFinite(saiHistoryWindow.total)) saiHistoryWindow.total++;
+                        }
+                        // Older history loaded while this message was being saved: that
+                        // rebuild reset the predecessor lookup, timestamp map and version
+                        // groups without this turn. Re-apply them from the rows above.
+                        if (historyGeneration !== handlerGeneration) {
+                            if (prevId) {
+                                const siblings = prevIdToMessageIds[prevId] || (prevIdToMessageIds[prevId] = []);
+                                if (!siblings.includes(messageId)) siblings.push(messageId);
+                            }
+                            for (const id of [messageId, prevId]) {
+                                const row = id && saiHistoryWindow.rows.get(id);
+                                if (row && Number.isFinite(row.createdAt) && !messageTimestamps[id]) messageTimestamps[id] = row.createdAt;
+                            }
+                            if (prevId && saiHistoryWindow.rows.get(messageId)?.is_alternative) {
+                                const versions = [...saiHistoryWindow.rows.values()]
+                                    .filter(row => row.bot && row.prev_id === prevId)
+                                    .sort((x, y) => x.createdAt - y.createdAt)
+                                    .map(row => ({ id: row.id, createdAt: row.createdAt }));
+                                if (versions.length > 1) alternativeMessageGroups[prevId] = versions;
+                            }
+                        }
+                    }
                     
                     // Also add to index map for historical message display on page refresh.
                     //
@@ -3978,7 +4174,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                     // the index update for it (as Chat Mode correctly does for real
                     // regens) left every continue permanently missing from
                     // messageIdToIndexMap and messageDisplayNumberMap.
-                    if (!isRegenerationDetected || isStoryMode()) {
+                    if ((!isRegenerationDetected || isStoryMode()) && !altMessageId) {
                         // messageIdToIndexMap is the window-relative fallback map.
                         // Only append an id that isn't already in it, so a duplicate
                         // SAI_NEW_MESSAGE (or a Story Mode regeneration re-firing for a
@@ -3993,6 +4189,14 @@ button[data-testid="ContextCapIndicator-Button"] {
                             messageIdToIndexMap[newIndex] = messageId;
                             debugLog('[Stats SAVE] Added message to index map at index:', newIndex, 'messageId:', messageId);
                         }
+                        // A scan that ran during the storage awaits above saw this
+                        // turn's wrappers before their ids were in the map and may
+                        // have marked them failed; give them a fresh chance, and scan
+                        // now that the ids are in the map (Story Mode schedules no
+                        // other scan here, and a short reply has no fingerprint for
+                        // the direct insert's fallback).
+                        statsFailedForWrappers = new WeakSet();
+                        setTimeout(() => { void processMessagesForStats(false); }, 150);
 
                         // Extend the calibrated Story Mode display numbering (see its
                         // declaration and the SAI_MESSAGES_LOADED handler). Anchor to the
@@ -4057,12 +4261,20 @@ button[data-testid="ContextCapIndicator-Button"] {
                     };
                     debugLog('[Stats SAVE] Storing model info without timestamp:', statsToStore);
                     await storeStatsForMessage(messageId, statsToStore, conversationId);
+                    if (!liveStateBelongsTo(activeCharacter, activeConversation || conversationId, handlerRoutePath)) { releasePendingMessage(messageId); return; }
                     
-                    // Add to index map
-                    const currentMaxIndex = Math.max(-1, ...Object.keys(messageIdToIndexMap).map(k => parseInt(k)));
-                    const newIndex = currentMaxIndex + 1;
-                    messageIdToIndexMap[newIndex] = messageId;
+                    // Same bookkeeping as the timestamped path: a bot id must be in
+                    // botMessageIds (the index-map role check relies on it), and a
+                    // regeneration replaces a position instead of appending one.
+                    if (role === 'bot' || !role) botMessageIds.add(messageId);
+                    if ((!isRegenerationDetected || isStoryMode()) && !altMessageId && !Object.values(messageIdToIndexMap).includes(messageId)) {
+                        const currentMaxIndex = Math.max(-1, ...Object.keys(messageIdToIndexMap).map(k => parseInt(k)));
+                        messageIdToIndexMap[currentMaxIndex + 1] = messageId;
+                    }
                     
+                    // No direct insert here; positional scans take over once the
+                    // map holds the id.
+                    releasePendingMessage(messageId);
                     // Trigger stats insertion
                     setTimeout(() => processMessagesForStats(true), 300);
                     setTimeout(() => processMessagesForStats(true), 800);
@@ -12309,7 +12521,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
     
     // Sequential retry wrapper - prevents race conditions from browser timer throttling
     // When a tab is in background, multiple setTimeout calls can fire at once on restore
-    async function insertStatsWithRetry(messageId, model, settings, createdAt, attempt = 1) {
+    async function insertStatsWithRetry(messageId, model, settings, createdAt, attempt = 1, options = {}) {
         const maxAttempts = 4;
         // First attempt is immediate (0ms delay), then use increasing delays for retries
         // This ensures we try to insert stats BEFORE processMessagesForStats runs (150ms debounce)
@@ -12318,8 +12530,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         if (attempt > maxAttempts) {
             debugLog('[Stats RETRY] Max attempts reached for message:', messageId?.substring(0, 8));
             // Decrement pending count since we're done trying (failed)
-            if (pendingNewMessageCount > 0) {
-                pendingNewMessageCount--;
+            if (pendingNewMessages.has(messageId)) {
+                releasePendingMessage(messageId);
                 debugLog('[Stats RETRY] Decremented pendingNewMessageCount to:', pendingNewMessageCount);
             }
             void processMessagesForStats(false);
@@ -12332,12 +12544,19 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             await new Promise(resolve => setTimeout(resolve, delay));
         }
         
+        // The user left the chat this reply belongs to: stop, don't write elsewhere.
+        if (!insertRouteMatches(options)) {
+            debugLog('[Stats RETRY] Route changed, abandoning insert for:', messageId?.substring(0, 8));
+            releasePendingMessage(messageId);
+            return;
+        }
+
         // Check if already successfully inserted (by this or another call)
         if (statsInsertedForMessageIds.has(messageId)) {
             debugLog('[Stats RETRY] Already inserted, stopping retries for:', messageId?.substring(0, 8));
             // Decrement pending count since insertion is complete
-            if (pendingNewMessageCount > 0) {
-                pendingNewMessageCount--;
+            if (pendingNewMessages.has(messageId)) {
+                releasePendingMessage(messageId);
                 debugLog('[Stats RETRY] Decremented pendingNewMessageCount to:', pendingNewMessageCount);
             }
             return;
@@ -12345,17 +12564,21 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         
         // Try to insert
         let success = false;
-        try { success = await insertStatsForRegeneratedMessage(messageId, model, settings, createdAt); }
+        try { success = await insertStatsForRegeneratedMessage(messageId, model, settings, createdAt, options); }
         catch (error) { statsInsertionInProgress.delete(messageId); debugLog('[Stats RETRY] Render failed:', error.message); }
+        // Every terminal success (inserted, already shown, nothing to display)
+        // releases the job; the no-display path used to leave it pending forever,
+        // which held Auto Story waiting on generation stats.
+        if (success || statsInsertedForMessageIds.has(messageId)) releasePendingMessage(messageId);
         
         // If failed and not yet inserted, retry
         if (!success && !statsInsertedForMessageIds.has(messageId)) {
             debugLog('[Stats RETRY] Attempt', attempt, 'failed, will retry for:', messageId?.substring(0, 8));
-            insertStatsWithRetry(messageId, model, settings, createdAt, attempt + 1);
+            insertStatsWithRetry(messageId, model, settings, createdAt, attempt + 1, options);
         }
     }
     
-    async function insertStatsForRegeneratedMessage(messageId, model, settings, createdAt) {
+    async function insertStatsForRegeneratedMessage(messageId, model, settings, createdAt, options = {}) {
         debugLog('[Stats REGEN] Attempting to insert stats for regenerated message:', messageId?.substring(0, 8));
         
         // Clear the sets if we're in a different conversation (handles page navigation)
@@ -12363,7 +12586,9 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             debugLog('[Stats REGEN] Conversation changed, clearing insertion tracking sets');
             statsInsertedForMessageIds.clear();
             statsInsertionInProgress.clear();
-            pendingNewMessageCount = 0; // Reset pending count on conversation change
+            // Pending jobs are NOT cleared here: the handler registered this very
+            // job a moment ago. Chat changes clear them in SAI_MESSAGES_LOADED,
+            // and retries for another chat stop at their route check.
             lastConversationIdForStatsSet = currentConversationId;
         }
         
@@ -12414,12 +12639,23 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 candidates.push({ wrapper, counter });
             }
         }
+        let fallbackWrapper = null;
         if (candidates.length === 1) {
             const { wrapper, counter } = candidates[0];
             targetCounterEl = counter;
             targetBubble = wrapper.querySelector('div[class*="bg-gray-4"][class*="rounded"], div[class*="px-\\[13px\\]"]');
+        } else if (candidates.length === 0 && options.newestFallback) {
+            // The page usually carries no message IDs (React props are invisible
+            // to the content script), so a brand-new reply can't be found by ID.
+            // Fall back to the newest wrapper, but only when it is unambiguously
+            // that reply; the regular scan backfills anything we decline here.
+            fallbackWrapper = newestReplyWrapper(wrappers, messageId, options.fingerprint, options.requestSentAt, options.receivedAt);
+            if (fallbackWrapper) {
+                targetBubble = fallbackWrapper.querySelector('div[class*="bg-gray-4"][class*="rounded"], div[class*="px-\\[13px\\]"]');
+                debugLog('[Stats REGEN] Using newest bot wrapper for new reply:', messageId?.substring(0, 8));
+            }
         }
-        // Never assign a new ID to the last/highest-version bubble by guessing.
+        // Never assign a new ID to a versioned (N/M, M > 1) bubble by guessing.
         // The regular scan can backfill an unversioned message from the history map.
 
         if (!targetBubble) {
@@ -12493,13 +12729,21 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             if (resolveVersionMessageId(targetCounterEl) !== messageId) {
                 debugLog('[Stats REGEN] Displayed version changed while awaiting storage, abandoning stale insert');
                 statsInsertionInProgress.delete(messageId);
-                if (pendingNewMessageCount > 0) pendingNewMessageCount--;
+                releasePendingMessage(messageId);
                 return true;
             }
         }
 
-        if (!targetBubble.isConnected || !headerContainer.isConnected ||
-            (!targetCounterEl && verifiedDomMessageId(messageWrapper || targetBubble) !== messageId)) {
+        // The fallback wrapper is re-checked after the awaits above: it must
+        // still be the newest wrapper and still unclaimed by another message.
+        const fallbackStillValid = fallbackWrapper && messageWrapper === fallbackWrapper &&
+            newestReplyWrapper(Array.from(document.querySelectorAll('div.w-full.flex.mb-lg')), messageId, options.fingerprint, options.requestSentAt, options.receivedAt) === fallbackWrapper;
+        // Re-verify everything after the awaits, immediately before writing: same
+        // chat, still attached, still this message, and not drawn elsewhere since.
+        if (!insertRouteMatches(options) || !targetBubble.isConnected || !headerContainer.isConnected ||
+            statsShownElsewhere(messageId, messageWrapper) ||
+            (!targetCounterEl && !fallbackStillValid && verifiedDomMessageId(messageWrapper || targetBubble) !== messageId) ||
+            (messageWrapper && !wrapperStillShows(messageWrapper, messageId, !!targetCounterEl, !!fallbackStillValid))) {
             statsInsertionInProgress.delete(messageId);
             return false;
         }
@@ -12551,6 +12795,15 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         
         // Set the content and version ID
         statsDiv.dataset.versionId = messageId;
+        statsDiv.dataset.versionCounter = findVersionCounter(messageWrapper || targetBubble)?.textContent.trim() || '';
+        // Verified by fingerprint + timing + append, or by the wrapper's own id;
+        // a counter resolved through the index map is positional.
+        statsDiv.dataset.idSource = fallbackStillValid ? 'verified' : scanIdSource(messageWrapper || targetBubble, messageId);
+        // Remember which message the fallback chose, so later scans identify the
+        // wrapper by ID instead of by index. Kept out of the DOM and re-verified
+        // against the reply text on every read (see verifiedDomMessageId), so a
+        // wrapper React later reuses for another message loses the id.
+        if (fallbackStillValid) syntheticWrapperIds.set(fallbackWrapper, { id: messageId, fingerprint: options.fingerprint });
         safeSetHTML(statsDiv, displayText);
         
         // Apply model change indicators after this new message is inserted
@@ -12562,8 +12815,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         // Remove from in-progress
         statsInsertionInProgress.delete(messageId);
         // Decrement pending count since insertion is complete
-        if (pendingNewMessageCount > 0) {
-            pendingNewMessageCount--;
+        if (pendingNewMessages.has(messageId)) {
+            releasePendingMessage(messageId);
             debugLog('[Stats REGEN] Decremented pendingNewMessageCount to:', pendingNewMessageCount);
         }
 
@@ -12613,7 +12866,268 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 if (typeof message?.id === 'string') ids.add(message.id);
             }
         }
+        // An id the direct insert assigned by fallback: only while the wrapper
+        // has no native id of its own and still shows that reply's text. A
+        // native id always wins, and a conflicting tag is dropped for good.
+        const synthetic = syntheticWrapperIds.get(wrapper);
+        if (synthetic) {
+            if (ids.size === 0 && replyFingerprintMatches(wrapper, synthetic.fingerprint)) ids.add(synthetic.id);
+            else syntheticWrapperIds.delete(wrapper);
+        }
         return ids.size === 1 ? ids.values().next().value : ids.size > 1 ? false : null;
+    }
+
+    // A direct insert is pinned to the chat its message arrived in.
+    function insertRouteMatches(options) {
+        return liveStateBelongsTo(options?.characterId, options?.conversationId, options?.routePath);
+    }
+
+    // UUIDs: the URL may carry a different case than the API.
+    function sameConversationId(a, b) {
+        return !!a && !!b && String(a).toLowerCase() === String(b).toLowerCase();
+    }
+
+    // True while the page's live stats state (index map, history window, the
+    // mounted chat) still belongs to this character/conversation. Checks the
+    // URL and, for routes without a conversation id (/chat/{character}), the
+    // conversation whose history was loaded last.
+    function liveStateBelongsTo(characterId, conversationId, routePath) {
+        const character = getCurrentCharacterId();
+        if (characterId && (!character || character.toLowerCase() !== String(characterId).toLowerCase())) return false;
+        const conversation = getCurrentConversationId();
+        if (conversationId && conversation && !sameConversationId(conversation, conversationId)) return false;
+        // Accepted on a route without a conversation id: the path must not have
+        // moved to another thread since (moving to this conversation's own
+        // explicit URL is fine).
+        if (routePath && window.location.pathname !== routePath && !(conversation && sameConversationId(conversation, conversationId))) return false;
+        // Only routes without a conversation id need the loaded history as a
+        // stand-in; on an explicit route the URL already settled it (and that
+        // chat's history may simply not have arrived yet).
+        if (!conversation && conversationId && saiHistoryWindow?.id && !sameConversationId(saiHistoryWindow.id, conversationId)) return false;
+        return true;
+    }
+
+    // True when the wrapper's text contains the reply whose opening produced
+    // `fingerprint` (see replyFingerprint() in xhr-intercept.js; the
+    // normalization and hash here MUST match it). Our own stats text is
+    // excluded so it can't produce a match.
+    function replyFingerprintMatches(wrapper, fingerprint) {
+        if (!wrapper || !fingerprint || !Number.isInteger(fingerprint.length) || typeof fingerprint.hash !== 'string') return false;
+        const clone = wrapper.cloneNode(true);
+        clone.querySelectorAll('.generation-stats').forEach(node => node.remove());
+        const chars = Array.from(clone.textContent.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''));
+        const length = fingerprint.length;
+        for (let start = 0; start + length <= chars.length; start++) {
+            let hash = 0x811c9dc5;
+            for (let i = start; i < start + length; i++) { hash ^= chars[i].codePointAt(0); hash = Math.imul(hash, 0x01000193) >>> 0; }
+            if (hash.toString(16) === fingerprint.hash) return true;
+        }
+        return false;
+    }
+
+    // True when a live stats block for messageId is attached to a wrapper other
+    // than this one. Replaces the in-memory statsInsertedForMessageIds skip the
+    // scan used to apply: that set goes stale when React drops a block, but the
+    // live DOM can't, so a message can be restored yet never drawn twice.
+    function statsShownElsewhere(messageId, wrapper) {
+        for (const block of document.querySelectorAll('.generation-stats')) {
+            if (block.dataset.versionId !== messageId || !block.isConnected) continue;
+            const owner = block.closest('div.w-full.flex.mb-lg');
+            if (owner && owner !== wrapper) return true;
+        }
+        return false;
+    }
+
+    function startWrapperFirstSeenObserver() {
+        const selector = 'div.w-full.flex.mb-lg';
+        let added = false;
+        const note = (node, time) => {
+            if (node.nodeType !== 1) return;
+            if (node.matches(selector) && !wrapperFirstSeen.has(node)) { wrapperFirstSeen.set(node, time); added = true; }
+            for (const wrapper of node.querySelectorAll(selector)) {
+                if (!wrapperFirstSeen.has(wrapper)) { wrapperFirstSeen.set(wrapper, time); added = true; }
+            }
+        };
+        const logCount = time => {
+            wrapperCountLog.push([time, document.querySelectorAll(selector).length]);
+            if (wrapperCountLog.length > 200) wrapperCountLog.splice(0, wrapperCountLog.length - 200);
+        };
+        const attach = () => {
+            if (!document.body) { setTimeout(attach, 50); return; }
+            note(document.body, 0); // present before we started watching
+            logCount(0);
+            new MutationObserver(mutations => {
+                const now = Date.now();
+                added = false;
+                for (const mutation of mutations) for (const node of mutation.addedNodes) note(node, now);
+                if (added) logCount(now);
+            }).observe(document.body, { childList: true, subtree: true });
+        };
+        attach();
+    }
+
+    // The newest message wrapper, if it can only be the brand-new reply
+    // `messageId`; otherwise null. Used when the page exposes no message IDs.
+    function newestReplyWrapper(wrappers, messageId, fingerprint, requestSentAt, receivedAt) {
+        const last = wrappers[wrappers.length - 1];
+        if (!last) return null;
+        // Positive evidence first: the newest wrapper must contain this reply's
+        // opening text. Shape checks alone can't tell a not-yet-rendered reply
+        // from the previous one, or a later reply from this one.
+        if (!replyFingerprintMatches(last, fingerprint)) return null;
+        // ...and must have appeared after this reply's request was sent. The
+        // previous reply was already on the page then, so it can't qualify even
+        // if its opening text matches. Wrappers never observed are refused.
+        // The window is tight on both sides: no earlier than just before the
+        // request (a placeholder bubble may be drawn a moment before the send),
+        // and no later than shortly after the response arrived, so a later
+        // reply can't be claimed by a slow retry.
+        const firstSeen = wrapperFirstSeen.get(last);
+        if (!Number.isFinite(requestSentAt) || !Number.isFinite(firstSeen) || firstSeen < requestSentAt - 250) return null;
+        if (Number.isFinite(receivedAt) && firstSeen > receivedAt + 5000) return null;
+        // The page must have gained a wrapper since the request went out. A
+        // previous reply that React merely remounted is a new node, but not a
+        // new message: the count stays the same.
+        const countBefore = wrapperCountAt(requestSentAt);
+        if (countBefore === null || wrappers.length <= countBefore) return null;
+        // Two recent wrappers opening with the same text: can't tell them apart.
+        if (wrappers.slice(-3, -1).some(other => replyFingerprintMatches(other, fingerprint))) return null;
+        const story = isStoryMode();
+        // Must be a bot wrapper.
+        // Must be a bot wrapper: Chat Mode bot messages carry the character link;
+        // Story Mode has no user wrappers at all.
+        if (!story && !last.querySelector('a[href*="/chatbot/"]')) return null;
+        // A multi-version position is a regeneration target, not a new reply.
+        const counter = findVersionCounter(last);
+        if (counter && Number(counter.textContent.trim().split('/')[1]) > 1) return null;
+        // Not already identified as, or showing stats for, another message.
+        const domId = verifiedDomMessageId(last);
+        if (domId === false || (domId && domId !== messageId)) return null;
+        const blocks = Array.from(last.querySelectorAll('.generation-stats'));
+        if (blocks.some(block => block.dataset.versionId && block.dataset.versionId !== messageId)) return null;
+        if (!blocks.some(block => block.dataset.versionId === messageId) && blocks.length) return null;
+        // In Chat Mode a fresh reply directly follows the user's message, which
+        // SpicyChat renders as soon as it is sent. If the newest wrapper follows
+        // another bot wrapper, the new reply hasn't rendered yet.
+        if (!story) {
+            // Same bot test the stats scan uses (character link), inverted.
+            const previous = wrappers[wrappers.length - 2];
+            if (!previous || previous.querySelector('a[href*="/chatbot/"]') || findVersionCounter(previous)) return null;
+        }
+        // Another wrapper already carries this message's stats.
+        if (statsShownElsewhere(messageId, last)) return null;
+        return last;
+    }
+
+    // Re-read the wrapper's version counter right before a write. A counter
+    // that appeared during an await (a regeneration landed) must resolve to
+    // messageId; one that vanished means the wrapper changed under us.
+    function liveVersionShows(wrapper, messageId, hadCounter, soleVersionVerified = false) {
+        const live = findVersionCounter(wrapper);
+        // A fresh reply the fallback identified (fingerprint + timing + append)
+        // is its wrapper's only version: '1/1' needs no history lookup.
+        if (live && soleVersionVerified && live.textContent.trim() === '1/1') return true;
+        if (live) return resolveVersionMessageId(live) === messageId;
+        return !hadCounter;
+    }
+
+    // The one identity check every writer runs right before touching the DOM:
+    // the live counter (if any) resolves to messageId, the wrapper's own id
+    // (if any) is messageId or one of its versions, and no other message's
+    // block (other than a sibling version's) has landed in the wrapper meanwhile.
+    function wrapperStillShows(wrapper, messageId, hadCounter, soleVersionVerified = false) {
+        if (!wrapper?.isConnected || !liveVersionShows(wrapper, messageId, hadCounter, soleVersionVerified)) return false;
+        const domId = verifiedDomMessageId(wrapper);
+        if (domId === false) return false;
+        const group = versionGroupForId(messageId);
+        const sameMessage = id => id === messageId || (!!group && versionGroupForId(id) === group);
+        if (domId && !sameMessage(domId)) return false;
+        // A sibling version's block is fine: writers replace or relabel it.
+        return !Array.from(wrapper.querySelectorAll('.generation-stats'))
+            .some(block => block.dataset.versionId && !sameMessage(block.dataset.versionId));
+    }
+
+    // How the scan knew which message a wrapper holds: 'verified' when the
+    // wrapper's own id (or a sibling version's) says so, 'position' when it
+    // came from the index map, directly or through version resolution. Only verified blocks may anchor the alignment,
+    // so a positional mistake can't confirm itself on the next scan.
+    function scanIdSource(wrapper, messageId) {
+        // Only the wrapper's own id counts. A resolved version counter isn't
+        // enough: without a DOM id the resolver picks the group by position.
+        const domId = verifiedDomMessageId(wrapper);
+        if (!domId) return 'position';
+        if (domId === messageId) return 'verified';
+        const group = versionGroupForId(messageId);
+        return group && versionGroupForId(domId) === group ? 'verified' : 'position';
+    }
+
+    // message id -> map index, with every version of a group at its group's index.
+    function historyIdIndex() {
+        const index = new Map();
+        for (const [key, id] of Object.entries(messageIdToIndexMap)) index.set(id, Number(key));
+        for (const group of Object.values(alternativeMessageGroups)) {
+            const at = group.map(entry => index.get(entry.id)).find(Number.isFinite);
+            if (at !== undefined) for (const entry of group) if (!index.has(entry.id)) index.set(entry.id, at);
+        }
+        return index;
+    }
+
+    // The message id a wrapper is known to hold: a DOM id (native, or tagged by
+    // the direct insert), else the id of the stats block already drawn on it.
+    // false when the wrapper carries conflicting ids.
+    function wrapperAnchorId(wrapper) {
+        const dom = verifiedDomMessageId(wrapper);
+        if (dom) return dom;
+        if (dom === false) return false;
+        const ids = new Set(Array.from(wrapper.querySelectorAll('.generation-stats'))
+            .filter(block => block.dataset.idSource === 'verified')
+            .map(block => block.dataset.versionId).filter(Boolean));
+        return ids.size === 1 ? ids.values().next().value : ids.size > 1 ? false : null;
+    }
+
+    // How page wrappers line up with messageIdToIndexMap: wrapper i holds map
+    // entry offset + i. Anchors (identified wrappers whose id is in the map) fix
+    // the offset and must all agree; if they disagree the page and map are out
+    // of step and offset is null (no positional lookups). With no anchors,
+    // bottom-align: the newest wrapper is the newest map entry.
+    // Anchoring matters while React has rendered a new user+reply pair before
+    // the handler appends their ids: bottom alignment would shift every lookup
+    // by that pair, anchors keep the old wrappers on their own ids.
+    function historyAlignment(wrappers) {
+        const index = historyIdIndex();
+        let offset = null;
+        for (let i = 0; i < wrappers.length; i++) {
+            const id = wrapperAnchorId(wrappers[i]);
+            if (id === false) return { offset: null, anchored: true };
+            if (!id || !index.has(id)) continue;
+            const candidate = index.get(id) - i;
+            if (offset === null) offset = candidate;
+            else if (offset !== candidate) return { offset: null, anchored: true };
+        }
+        // Anchors fix one point, not the span: a message missing from the map
+        // between an anchor and a wrapper shifts everything above it, and a
+        // full missing turn even keeps the user/bot pattern. Require that the
+        // page and the map also end together (the tail is shared); otherwise
+        // the page holds something the map doesn't, so place nothing.
+        if (offset !== null) {
+            const tailOffset = Object.keys(messageIdToIndexMap).length - wrappers.length;
+            return { offset: offset === tailOffset && offset >= 0 ? offset : null, anchored: true };
+        }
+        // No anchors. A page with more wrappers than the map has messages the
+        // map hasn't recorded (yet), and nothing tells us where they are, so
+        // make no positional guesses...
+        const count = Object.keys(messageIdToIndexMap).length;
+        // ...and only when the map and the page are the same length. A longer
+        // map usually means a reply the map already holds isn't rendered yet
+        // (or was, but its insert timed out): bottom alignment would shift
+        // every id up one. Anchored alignment can accept a longer map, since
+        // verified anchors pin the offset.
+        if (wrappers.length !== count) return { offset: null, anchored: false };
+        // While a new message is pending the map may already hold it before React
+        // renders it, so bottom alignment would hand each wrapper its successor's
+        // id. The direct insert handles the new message; guess again once it's done.
+        if (pendingAppends.size > 0) return { offset: null, anchored: false };
+        return { offset: count - wrappers.length, anchored: false };
     }
 
     function verifiedHistoryId(wrapper) {
@@ -12623,27 +13137,26 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         const wrappers = Array.from(document.querySelectorAll('div.w-full.flex.mb-lg'));
         const index = wrappers.indexOf(wrapper);
         const count = Object.keys(messageIdToIndexMap).length;
-        if (index < 0 || wrappers.length > count || pendingNewMessageCount > 0) return null;
-        const offset = count - wrappers.length;
-        let anchors = 0;
-        for (let i = 0; i < wrappers.length; i++) {
-            const actual = verifiedDomMessageId(wrappers[i]);
-            if (actual === false) return null;
-            if (!actual) continue;
-            const expected = messageIdToIndexMap[offset + i];
-            if (!expected) return null;
-            if (actual !== expected) {
-                const actualGroup = versionGroupForId(actual);
-                if (!actualGroup || actualGroup !== versionGroupForId(expected)) return null;
+        if (index < 0 || !historyMatchesView()) return null;
+        // Identified wrappers fix the alignment, including a page with older
+        // wrappers above the map's window. Outside the window: no answer.
+        // Anchors are verified identities, so this holds even while a new
+        // message is pending (a regeneration's own lookup needs it then).
+        const alignment = historyAlignment(wrappers);
+        if (alignment.anchored) {
+            const id = alignment.offset === null ? null : (messageIdToIndexMap[alignment.offset + index] || null);
+            // Same role check as the scan's positional lookups.
+            if (id && !isStoryMode()) {
+                const bot = !!findVersionCounter(wrapper) || !!wrapper.querySelector('a[href*="/chatbot/"], .rounded-\\[4px_20px_20px_20px\\]');
+                if (bot !== botMessageIds.has(id)) return null;
             }
-            anchors++;
+            return id;
         }
-        if (anchors) return messageIdToIndexMap[offset + index] || null;
+        if (pendingAppends.size > 0) return null;
         // Isolated worlds often have no native IDs at all. Accept only the complete
         // current history window, with consistent role and version structure at
         // every position. Never pick a group by a globally matching version count.
-        if (!currentConversationId || wrappers.length !== count || count < 2 ||
-            (getCurrentConversationId() && getCurrentConversationId() !== currentConversationId)) return null;
+        if (!currentConversationId || wrappers.length !== count || count < 2) return null;
         for (let i = 0; i < wrappers.length; i++) {
             const expected = messageIdToIndexMap[i];
             const counter = findVersionCounter(wrappers[i]);
@@ -12665,8 +13178,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         if (current < 1 || current > total || total < 1) return null;
         const wrapper = versionCounter.closest('div.w-full.flex.mb-lg');
         if (!wrapper) return null;
-        const routeId = getCurrentConversationId();
-        if (routeId && currentConversationId && routeId !== currentConversationId) return null;
+        // Version groups come from the loaded history: they must be this thread's.
+        if (!historyMatchesView()) return null;
         const explicitId = verifiedDomMessageId(wrapper);
         if (explicitId === false) return null;
         if (total === 1) return explicitId || verifiedHistoryId(wrapper);
@@ -12733,8 +13246,41 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
 
         // Calculate offset: if page shows fewer messages than stored, offset to the end
         const messagesOnPage = messageWrappers.length;
-        const storageOffset = Math.max(0, totalMessages - messagesOnPage);
-        const historyMatchesRoute = !getCurrentConversationId() || getCurrentConversationId() === currentConversationId;
+        // Align the map to the page by identified wrappers (see historyAlignment).
+        // The old max(0, total - onPage) clamp top-aligned a map shorter than the
+        // page, shifting every lookup onto a different message. Now the offset
+        // may be negative (wrappers above the map resolve to nothing) or null
+        // (anchors disagree: no positional lookups at all).
+        const alignment = historyAlignment(Array.from(messageWrappers));
+        const storageOffset = alignment.offset;
+        // The map must belong to the thread on screen (see historyMatchesView),
+        // so the previous chat's map is never applied to a newly mounted thread.
+        const historyMatchesRoute = historyMatchesView();
+        // Index-map fallback with a role cross-check: a bot wrapper must map to a
+        // known bot id and a user wrapper to a non-bot id. A mismatch means the
+        // map and page are out of step here, so resolve to nothing rather than
+        // to a neighbour. expectBot null skips the check (Story Mode pre-check).
+        // Positional lookups use the map as it was when the alignment was taken.
+        // A rebuild during this scan's awaits (older history loaded) bumps
+        // historyGeneration; writes check it and leave the work to a rescan.
+        const scanGeneration = historyGeneration;
+        const mapSnapshot = { ...messageIdToIndexMap };
+        let rescanAfterRebuild = false;
+        const historyRebuilt = () => {
+            if (historyGeneration === scanGeneration) return false;
+            rescanAfterRebuild = true;
+            return true;
+        };
+        const mappedIdAt = (index, expectBot) => {
+            if (!historyMatchesRoute || storageOffset === null || !Number.isInteger(index)) return undefined;
+            const id = mapSnapshot[index];
+            if (id === undefined) return undefined;
+            if (expectBot !== null && !isStoryMode() && botMessageIds.has(id) !== expectBot) {
+                debugLog('[Stats] Index map role mismatch at', index, '- skipping', id);
+                return undefined;
+            }
+            return id;
+        };
         debugLog('[Stats] Messages on page:', messagesOnPage, 'Storage offset:', storageOffset);
 
         // Process messages in reverse order (bottom to top, newest first)
@@ -12804,7 +13350,43 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             }
             const existingNumber = existingStatsDiv?.dataset.versionId && getMessageNumber(existingStatsDiv.dataset.versionId);
             const staleStoryNumber = isStoryMode() && timestampEnabled && existingNumber && existingStatsDiv && Number(existingStatsDiv.textContent.match(/[|] #([0-9]+)/)?.[1]) !== existingNumber;
-            if (staleStoryNumber || (hasVersionCounter && (!displayedVersionId || (existingStatsDiv && existingStatsDiv.dataset.versionId !== displayedVersionId)))) {
+            // A block records the counter text it was drawn under. When the shown
+            // version can't be resolved (no DOM IDs, or the map is out of step),
+            // keep the block unless the counter changed since, i.e. the user
+            // switched versions. Deleting it on every unresolved pass wiped stats
+            // from regenerated messages whenever resolution failed.
+            const counterText = hasVersionCounter ? versionCounter.textContent.trim() : '';
+            // Blocks drawn before counters were recorded: adopt the current text
+            // (assume unchanged) rather than deleting a block we can't judge.
+            if (existingStatsDiv && existingStatsDiv.dataset.versionCounter === undefined) {
+                existingStatsDiv.dataset.versionCounter = counterText;
+            }
+            // A switch shows a different ordinal; a new sibling only raises the
+            // total (1/2 -> 1/3 is the same message). A shrinking total means a
+            // version was removed, so the shown one can't be trusted either.
+            const parseCounter = text => { const m = /^(\d+)\/(\d+)$/.exec(text || ''); return m ? [Number(m[1]), Number(m[2])] : null; };
+            // A block drawn before any counter existed belongs to version 1 (the
+            // only version then): '' reads as 1/1, so 1/2 keeps it and 2/2 doesn't.
+            const drawnUnder = existingStatsDiv?.dataset.versionCounter === '' ? [1, 1] : parseCounter(existingStatsDiv?.dataset.versionCounter);
+            const shownNow = parseCounter(counterText);
+            const counterMoved = !drawnUnder || !shownNow || drawnUnder[0] !== shownNow[0] || shownNow[1] < drawnUnder[1];
+            const unresolvedSwitch = hasVersionCounter && !displayedVersionId && existingStatsDiv && counterMoved;
+            const resolvedMismatch = hasVersionCounter && displayedVersionId && existingStatsDiv &&
+                existingStatsDiv.dataset.versionId !== displayedVersionId;
+            // The wrapper now identifies (by DOM id) as a different message than
+            // the block's, outside its version group: the block is someone else's.
+            const wrapperIdNow = existingStatsDiv?.dataset.versionId ? verifiedDomMessageId(wrapper) : null;
+            const identityMoved = !!wrapperIdNow && wrapperIdNow !== existingStatsDiv.dataset.versionId &&
+                (versionGroupForId(wrapperIdNow) === null || versionGroupForId(wrapperIdNow) !== versionGroupForId(existingStatsDiv.dataset.versionId));
+            // A block placed by position is only as good as the alignment it was
+            // drawn under. If the current map puts a different message here (a
+            // gap in the map was filled since), the block is wrong: remove it so
+            // this pass redraws it, and so its id can be drawn where it belongs
+            // (the scan runs bottom-up, so this happens before that wrapper).
+            const positionedId = existingStatsDiv?.dataset.idSource === 'position' && !hasVersionCounter
+                ? mappedIdAt(storageOffset + messageIndex, isBotMessage) : undefined;
+            const positionMoved = typeof positionedId === 'string' && positionedId !== existingStatsDiv.dataset.versionId;
+            if (staleStoryNumber || unresolvedSwitch || resolvedMismatch || identityMoved || positionMoved) {
                 if (existingStatsDiv?.dataset.versionId) {
                     statsInsertedForMessageIds.delete(existingStatsDiv.dataset.versionId);
                     existingStatsDiv.remove();
@@ -12829,7 +13411,9 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 
                 // Check if we need to update the stats (e.g., from partial to full model format)
                 if (isBotMessage) {
-                    let messageId = displayedVersionId || extractMessageId(wrapper);
+                    // A drawn block knows its own message: refresh that, never a
+                    // positional guess that may point at a different message.
+                    let messageId = displayedVersionId || existingStatsDiv.dataset.versionId || extractMessageId(wrapper);
                     debugLog('[Stats] Bot message, messageId:', messageId);
                     
                     // Try fallback to index map if extraction failed
@@ -12838,8 +13422,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                         // Use cached storageOffset calculated at start of function
                         const correctedIndex = storageOffset + messageIndex;
                         
-                        if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
-                            messageId = messageIdToIndexMap[correctedIndex];
+                        if (mappedIdAt(correctedIndex, true) !== undefined) {
+                            messageId = mappedIdAt(correctedIndex, true);
                             debugLog('[Stats] Using fallback messageId from index map:', messageId);
                         }
                     }
@@ -12847,6 +13431,16 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     if (messageId) {
                         const latestStats = await getStatsForMessage(messageId);
                         debugLog('[Stats] Latest stats from storage:', latestStats);
+                        // Another path may have updated or replaced this block, or the
+                        // user may have switched versions, while storage was read.
+                        // Only refresh a block that still shows this message.
+                        const blockStillOurs = existingStatsDiv.isConnected &&
+                            (!existingStatsDiv.dataset.versionId || existingStatsDiv.dataset.versionId === messageId) &&
+                            liveVersionShows(wrapper, messageId, hasVersionCounter);
+                        if (!blockStillOurs) {
+                            messageIndex--;
+                            continue;
+                        }
                         if (latestStats?.model && latestStats.model.includes('→')) {
                             // We have full format in storage but need to check if it's displayed
                             const existingText = existingStatsDiv.textContent;
@@ -12919,11 +13513,11 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 
                 // Story Mode: If we can extract a messageId and check its role, use that for detection
                 if (!isBotMessage && isStoryMode()) {
-                    let preCheckMessageId = extractMessageId(wrapper);
+                    let preCheckMessageId = (verifiedDomMessageId(wrapper) || null) || extractMessageId(wrapper);
                     if (!preCheckMessageId) {
                         const correctedIndex = storageOffset + messageIndex;
-                        if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
-                            preCheckMessageId = messageIdToIndexMap[correctedIndex];
+                        if (mappedIdAt(correctedIndex, null) !== undefined) {
+                            preCheckMessageId = mappedIdAt(correctedIndex, null);
                         }
                     }
                     if (preCheckMessageId) {
@@ -12938,7 +13532,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 
                 if (effectiveIsBotMessage) {
                 // Bot message - show full stats
-                let messageId = extractMessageId(wrapper);
+                let messageId = (verifiedDomMessageId(wrapper) || null) || extractMessageId(wrapper);
                 
                 if (DEBUG_MODE) {
                     debugLog('[Stats DISPLAY] ========== PROCESSING BOT MESSAGE ==========');
@@ -12959,8 +13553,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                         debugLog('[Stats DISPLAY] Fallback - correctedIndex:', correctedIndex, 'map has:', messageIdToIndexMap[correctedIndex]);
                     }
                     debugLog('[Stats] Extracted messageId:', messageId, 'messageIndex:', messageIndex, 'correctedIndex:', correctedIndex, 'map has:', messageIdToIndexMap[correctedIndex]);
-                    if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
-                        messageId = messageIdToIndexMap[correctedIndex];
+                    if (mappedIdAt(correctedIndex, true) !== undefined) {
+                        messageId = mappedIdAt(correctedIndex, true);
                         if (DEBUG_MODE) {
                             debugLog('[Stats DISPLAY] Using mapped messageId:', messageId);
                         }
@@ -12974,8 +13568,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 
                 // Skip if this message was already handled or is being handled by insertStatsWithRetry
                 // This prevents duplicate stats when both paths try to insert
-                if (messageId && statsInsertionInProgress.has(messageId)) {
-                    debugLog('[Stats DISPLAY] Message already handled or in progress by insertStatsForRegeneratedMessage, skipping');
+                if (messageId && (statsInsertionInProgress.has(messageId) || statsShownElsewhere(messageId, wrapper))) {
+                    debugLog('[Stats DISPLAY] Message already handled, in progress, or shown on another wrapper, skipping');
                     delete actionContainer.dataset.statsProcessing;
                     messageIndex--;
                     continue;
@@ -12998,7 +13592,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     // to prevent endless retries on every mutation
                     // BUT: Only mark as failed if there are no pending new messages
                     // New messages may not have their data-message-id set yet
-                    if (!messageId && pendingNewMessageCount === 0) {
+                    if (!messageId && pendingNewMessageCount === 0 && storageOffset !== null) {
                         statsFailedForWrappers.add(wrapper);
                         debugLog('[Stats] Marked wrapper as failed (no message ID)');
                     } else if (!messageId) {
@@ -13028,6 +13622,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 // Add data-version-id to prevent being hidden by the regeneration switcher CSS
                 if (messageId) {
                     statsDiv.dataset.versionId = messageId;
+                    statsDiv.dataset.versionCounter = findVersionCounter(wrapper)?.textContent.trim() || '';
+                    statsDiv.dataset.idSource = scanIdSource(wrapper, messageId);
                 }
                 
                 debugLog('[Stats] Checking stats content:', generationStats);
@@ -13071,8 +13667,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 }
                 debugLog('[Stats] Stats div innerHTML:', statsDiv.innerHTML);
                 
-                if (!wrapper.isConnected || !actionContainer.isConnected || (hasVersionCounter &&
-                    resolveVersionMessageId(findVersionCounter(wrapper)) !== messageId)) {
+                if (!wrapper.isConnected || !actionContainer.isConnected || historyRebuilt() || statsShownElsewhere(messageId, wrapper) ||
+                    !wrapperStillShows(wrapper, messageId, hasVersionCounter)) {
                     delete actionContainer.dataset.statsProcessing;
                     messageIndex--;
                     continue;
@@ -13122,6 +13718,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                             safeSetHTML(racedStatsDiv, displayText);
                             if (messageId) {
                                 racedStatsDiv.dataset.versionId = messageId;
+                                racedStatsDiv.dataset.versionCounter = findVersionCounter(wrapper)?.textContent.trim() || '';
+                                racedStatsDiv.dataset.idSource = scanIdSource(wrapper, messageId);
                             }
                         } else {
                             debugLog('[Stats] Stats div for another version appeared during processing, leaving it untouched');
@@ -13178,14 +13776,14 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     continue;
                 }
                 
-                let messageId = extractMessageId(wrapper);
+                let messageId = (verifiedDomMessageId(wrapper) || null) || extractMessageId(wrapper);
                 debugLog('[Stats] User message - extracted messageId:', messageId, 'messageIndex:', messageIndex);
                     
                     // Fallback to combined index map if extraction failed
                     if (!messageId) {
                         const correctedIndex = storageOffset + messageIndex;
-                        if (historyMatchesRoute && messageIdToIndexMap[correctedIndex] !== undefined) {
-                            messageId = messageIdToIndexMap[correctedIndex];
+                        if (mappedIdAt(correctedIndex, false) !== undefined) {
+                            messageId = mappedIdAt(correctedIndex, false);
                             debugLog('[Stats] User message - using fallback from combined index map:', messageId);
                         }
                     }
@@ -13194,8 +13792,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     debugLog('[Stats] User message - generationStats:', generationStats);
                     
                     // Skip if this message was already handled or is being handled
-                    if (messageId && statsInsertionInProgress.has(messageId)) {
-                        debugLog('[Stats] User message already handled or in progress, skipping');
+                    if (messageId && (statsInsertionInProgress.has(messageId) || statsShownElsewhere(messageId, wrapper))) {
+                        debugLog('[Stats] User message already handled, in progress, or shown on another wrapper, skipping');
                         delete actionContainer.dataset.statsProcessing;
                         messageIndex--;
                         continue;
@@ -13206,7 +13804,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                         debugLog('[Stats] User message - no timestamp, skipping');
                         // If we couldn't extract a messageId, mark this wrapper as failed
                         // BUT: Only mark as failed if there are no pending new messages
-                        if (!messageId && pendingNewMessageCount === 0) {
+                        if (!messageId && pendingNewMessageCount === 0 && storageOffset !== null) {
                             statsFailedForWrappers.add(wrapper);
                             debugLog('[Stats] Marked user message wrapper as failed (no message ID)');
                         } else if (!messageId) {
@@ -13218,7 +13816,10 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     }
 
                     const timestamp = await formatTimestamp(generationStats.timestamp);
-                    if (!timestamp) {
+                    // Re-check after the awaits: another pass may have drawn this
+                    // message on a different wrapper, or the wrapper may be gone.
+                    if (!timestamp || !wrapper.isConnected || historyRebuilt() || statsShownElsewhere(messageId, wrapper) ||
+                        !wrapperStillShows(wrapper, messageId, false)) {
                         delete actionContainer.dataset.statsProcessing;
                         messageIndex--;
                         continue;
@@ -13242,6 +13843,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                     // Add data-version-id to prevent being hidden by the regeneration switcher CSS
                     if (messageId) {
                         statsDiv.dataset.versionId = messageId;
+                        statsDiv.dataset.versionCounter = findVersionCounter(wrapper)?.textContent.trim() || '';
+                        statsDiv.dataset.idSource = scanIdSource(wrapper, messageId);
                     }
 
                     // Build display content for user messages
@@ -13304,6 +13907,10 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             }
         }
         
+        // Writes skipped because older history was loaded mid-scan: redo them
+        // against the rebuilt map.
+        if (rescanAfterRebuild) setTimeout(() => { void processMessagesForStats(false); }, 0);
+
         // After all stats are inserted, apply model change indicators
         applyModelChangeIndicators();
     }
@@ -14331,6 +14938,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
     
     // Register only once every helper/state declaration is initialized. Events
     // received during startup are replayed in order; subsequent events use the same handler.
+    startWrapperFirstSeenObserver();
     saiStatsEventHandler = handleSaiStatsEvent;
     for (const event of saiEarlyStatsEvents.splice(0)) {
         void handleSaiStatsEvent(event).catch(error => console.warn('[Stats] Startup event failed:', error.message));

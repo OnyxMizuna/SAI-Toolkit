@@ -126,6 +126,38 @@
             /\/(?:chat|story)(?:[-/]|$)/i.test(parsed.pathname) &&
             !/(?:image|rulebook|lorebook|attach|memor(?:y|ies)|report|feedback|rating|delete|settings)/i.test(parsed.pathname);
     }
+    // alt_message_id of a regeneration request, or null. A typed send right after
+    // a regen also carries alt_message_id (the reply version being answered), but
+    // it is a new message: reading it as a regen kept both new messages out of the
+    // stats index map, so stats stopped resolving for the newest messages.
+    function regenAltMessageId(body) {
+        if (!body || !body.alt_message_id) return null;
+        if (typeof body.message === 'string' && body.message.trim()) return null;
+        return body.alt_message_id;
+    }
+    // Fingerprint of a reply's opening text: length + FNV-1a hash of its first
+    // letters/digits, lowercased. Lets content.js confirm which page wrapper holds
+    // a new reply without the reply text itself crossing postMessage. MUST match
+    // replyFingerprintMatches() in content.js.
+    function replyFingerprint(text) {
+        if (typeof text !== 'string') return null;
+        const normalized = text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+        if (normalized.length < 16) return null;
+        const head = normalized.slice(0, 48);
+        let hash = 0x811c9dc5;
+        for (const ch of head) { hash ^= ch.codePointAt(0); hash = Math.imul(hash, 0x01000193) >>> 0; }
+        return { length: Array.from(head).length, hash: hash.toString(16) };
+    }
+    // continue_chat:true means two different things. With prev_id (the user
+    // message being answered) it regenerates that reply: the response shares
+    // prev_id with the original. Without prev_id it's a continue: a new bot
+    // message after the last one (response prev_id = that bot message). Only
+    // the first replaces a position; a continue must be appended to the map.
+    function isRegenContinue(body) {
+        if (!body || typeof body !== 'object' || body.continue_chat !== true) return false;
+        if (typeof body.message === 'string' && body.message.trim()) return false;
+        return typeof body.prev_id === 'string' && !!body.prev_id;
+    }
     function isGenerationPost(method, url, body) {
         if (!isGenerationCandidate(method, url)) return false;
         const parsed = apiURL(url);
@@ -141,7 +173,7 @@
         return String(method || '').toUpperCase() === 'GET' && parsed &&
             /\/characters\/[^/]+\/messages(?:\/[^/]+)?\/?$/i.test(parsed.pathname) ? parsed : null;
     }
-    function emitHistory(data, parsed) {
+    function emitHistory(data, parsed, requestPagePath) {
         if (!data || !Array.isArray(data.messages)) return;
         const path = parsed.pathname.match(/\/characters\/([^/]+)\/messages(?:\/([^/]+))?\/?$/i);
         const rows = data.messages.filter(m => m && typeof m.id === 'string' && m.id);
@@ -164,7 +196,8 @@
         window.postMessage({type:'SAI_MESSAGES_LOADED', characterId:path?.[1] || null,
             conversationId, label:data.label || null,
             numMessages:typeof data.num_messages === 'number' ? data.num_messages : null,
-            olderPage:parsed.searchParams.has('last_id'), cursor:parsed.searchParams.get('last_id'), botMessages,userMessages}, '*');
+            olderPage:parsed.searchParams.has('last_id'), cursor:parsed.searchParams.get('last_id'),
+            requestPagePath:typeof requestPagePath === 'string' ? requestPagePath : null, botMessages,userMessages}, '*');
         loadedMessageIds = botMessages.map(m=>m.id).reverse().slice(-MAX_LOADED_MESSAGE_IDS);
     }
     function generationResponse(data) {
@@ -369,9 +402,10 @@
         
         // History observations are equivalent on Fetch and XHR.
         const history = historyURL(this._method, this._url);
+        const requestPagePath = location.pathname;
         if (history) this.addEventListener('load', function() {
             if (this.status < 200 || this.status >= 300) return;
-            try { emitHistory(this.responseType === 'json' ? this.response : JSON.parse(this.responseText), history); }
+            try { emitHistory(this.responseType === 'json' ? this.response : JSON.parse(this.responseText), history, requestPagePath); }
             catch (error) { debugLog('[Stats] History response unavailable:', error.message); }
         }, {once:true});
 
@@ -470,10 +504,13 @@
                     // response payload alone can't distinguish regenerations
                     // from first-time replies (both carry prev_id), so we read
                     // them from the request and close over them in the load
-                    // handler. continue_chat:true = regen/continue; an explicit
-                    // alt_message_id field also indicates a regen.
-                    const isRegenerationRequested = parsedBody.continue_chat === true;
-                    const altMessageIdFromRequest = parsedBody.alt_message_id || null;
+                    // handler. continue_chat:true is a regen only with prev_id (see
+                    // isRegenContinue); without one it's a continue. alt_message_id
+                    // only means a regen when no message was typed: a typed send
+                    // made right after a regeneration also carries it, naming the
+                    // reply version being answered. That send is a new message.
+                    const isRegenerationRequested = isRegenContinue(parsedBody);
+                    const altMessageIdFromRequest = regenAltMessageId(parsedBody);
 
                     // Listen for the response
                     const generationXHR = this;
@@ -558,6 +595,8 @@
                                     prevId: prevId,
                                     userMessageSentAt: typeof parsedBody.message === 'string' && parsedBody.message.trim() && !isRegenerationRequested && !altMessageIdFromRequest ? userMessageTimestamp : null,
                                     responseContentLength: typeof responseContent === 'string' ? responseContent.length : null,
+                                    responseFingerprint: replyFingerprint(responseContent),
+                                    requestSentAt: userMessageTimestamp,
                                     responseEngine: responseModel
                                 }, '*');
                                 
@@ -674,6 +713,7 @@
         // POST /chat or /story via fetch
         const fetchMethod = options?.method || (url instanceof Request ? url.method : 'GET');
         const fetchRequestURL = url instanceof Request ? url.url : url;
+        const requestPagePath = location.pathname; // the page that asked, for history ownership
         let isFetchChatPost = isGenerationCandidate(fetchMethod, fetchRequestURL);
         let requestGeneration = { model: null, settings: null };
         let hasUserMessage = false;
@@ -716,8 +756,8 @@
         if (isFetchChatPost) {
             userMessageTimestamp = Date.now();
             if (requestBody) {
-                isRegenerationRequested = requestBody.continue_chat === true;
-                altMessageIdFromRequest = requestBody.alt_message_id || null;
+                isRegenerationRequested = isRegenContinue(requestBody);
+                altMessageIdFromRequest = regenAltMessageId(requestBody);
                 hasUserMessage = typeof requestBody.message === 'string' && !!requestBody.message.trim();
                 requestGeneration = { model: requestBody.inference_model || null, settings: requestBody.inference_settings || null };
             }
@@ -745,7 +785,7 @@
 
         const history = !options?.__saiExportRead && historyURL(fetchMethod, fetchRequestURL);
         if (history && response.ok && !/text\/event-stream|ndjson/i.test(response.headers.get('content-type') || '')) {
-            try { response.clone().json().then(data => emitHistory(data, history)).catch(() => {}); } catch (_) {}
+            try { response.clone().json().then(data => emitHistory(data, history, requestPagePath)).catch(() => {}); } catch (_) {}
         }
 
         // Intercept GET /v2/characters/{id} - character details for page title
@@ -849,6 +889,8 @@
                         prevId: prevId,
                         userMessageSentAt: hasUserMessage && !isRegenerationRequested && !altMessageIdFromRequest ? userMessageTimestamp : null,
                         responseContentLength: typeof data.message.content === 'string' ? data.message.content.length : null,
+                        responseFingerprint: replyFingerprint(data.message.content),
+                        requestSentAt: userMessageTimestamp,
                         responseEngine: responseModel
                     }, '*');
                     
