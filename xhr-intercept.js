@@ -22,7 +22,11 @@
  *   body only — they never alter responses)
  * ✓ LOCAL-ONLY STORAGE: All data saved to chrome.storage.local (browser)
  * ✓ NO EXTERNAL CONNECTIONS: This script makes zero network requests
- * ✓ NO CREDENTIALS: Does not access passwords, tokens, or auth headers
+ * ✓ CREDENTIALS STAY IN THE PAGE: SpicyChat's own API headers (including its
+ *   sign-in token) are kept in page memory only, so chat export and Memories
+ *   refresh (page-context.js) can call SpicyChat's API as the signed-in user.
+ *   They are never stored, passed to the extension, or sent anywhere else.
+ *   (Moved here from page-context.js in 1.3.8 so one script owns the wrappers.)
  *
  * WHAT WE READ (always):
  * - inference_model: Model name (e.g., "llama-3.1-70b")
@@ -30,6 +34,10 @@
  * - createdAt: Timestamp for organizing saved profiles
  * - conversation_id / character_id: For organizing stats by conversation
  * - response.engine: The actual model the server used (may differ from request)
+ * - Request headers on calls to prod.nd-api.com (Authorization, X-Guest-UserId,
+ *   X-Country, X-App-Id, X-App-Version, X-Platform, X-Platform-OS) and a
+ *   refreshed access token from SpicyChat's sign-in provider (gamma.kinde.com),
+ *   kept in window.__lastAuthHeaders / window.__kindeAccessToken
  *
  * WHAT WE READ ONLY WHEN MESSAGE RECOVERY IS ENABLED:
  * - body.message: The text of the user's outgoing chat message
@@ -65,7 +73,7 @@
  * WHAT WE DO NOT READ (ever):
  * ✗ Bot/AI response content (only the response.message.id, engine, and
  *   timestamps are read; response.message.content is never persisted)
- * ✗ User credentials or authentication tokens
+ * ✗ Passwords; tokens are only held in page memory as described above
  * ✗ Personal information or account details
  * ✗ Payment information
  *
@@ -414,505 +422,348 @@
         }, '*');
     }
     
-    // Intercept XMLHttpRequest
+    // =========================================================================
+    // NETWORK LAYER — one wrapper per native API (XMLHttpRequest, fetch)
+    // =========================================================================
+    // Everything the toolkit does with SpicyChat's traffic goes through the two
+    // wrappers below, and both call the same helpers, so a request is treated
+    // the same whichever transport SpicyChat's client happens to use:
+    //   1. captureApiHeaders / captureKindeToken — remember SpicyChat's own API
+    //      headers and refreshed sign-in token, used by chat export and Memories
+    //      refresh (page-context.js getSpicyApiHeaders). They stay in the page.
+    //   2. overrideRequestBody — the model override and NSFW override the user
+    //      turned on (the only changes ever made to a request).
+    //   3. recoverySnapshot — Message Recovery's copy of the typed text, kept
+    //      only until the request succeeds.
+    //   4. describeGeneration + emitGeneration, emitHistory, emitImageMessage —
+    //      metadata for generation stats, read from a copy of the response after
+    //      SpicyChat has it.
+
+    // --- 1. API headers and sign-in token -----------------------------------
+    window.__lastAuthHeaders = window.__lastAuthHeaders || {};
+    window.__kindeAccessToken = window.__kindeAccessToken || null;
+    // Lowercase name as sent → the name the export / Memories requests use.
+    const CAPTURED_API_HEADERS = {
+        'authorization': 'Authorization', 'x-guest-userid': 'X-Guest-UserId', 'x-country': 'X-Country',
+        'x-app-id': 'X-App-Id', 'x-app-version': 'X-App-Version', 'x-platform': 'X-Platform', 'x-platform-os': 'X-Platform-OS'
+    };
+    function captureApiHeaders(url, readHeader) {
+        if (!String(url || '').includes('prod.nd-api.com')) return;
+        for (const [lower, canonical] of Object.entries(CAPTURED_API_HEADERS)) {
+            const value = readHeader(lower);
+            if (value) window.__lastAuthHeaders[canonical] = value;
+        }
+    }
+    function isKindeTokenURL(url) {
+        return String(url || '').includes('gamma.kinde.com/oauth2/token');
+    }
+    function captureKindeToken(data, transport) {
+        if (!data || !data.access_token) return;
+        window.__kindeAccessToken = data.access_token;
+        window.__lastAuthHeaders.Authorization = 'Bearer ' + data.access_token;
+        console.log('[Memories] Captured fresh Kinde access token (' + transport + ')');
+    }
+    // Case-insensitive read from fetch's init.headers: a plain object (SpicyChat sends
+    // lowercase names), a Headers instance, or an array of [name, value] pairs.
+    function readHeaderCI(headers, name) {
+        if (!headers) return null;
+        if (typeof headers.get === 'function') return headers.get(name);
+        const lname = name.toLowerCase();
+        if (Array.isArray(headers)) {
+            const pair = headers.find(p => Array.isArray(p) && String(p[0]).toLowerCase() === lname);
+            return pair ? pair[1] : null;
+        }
+        for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === lname) return headers[key];
+        }
+        return null;
+    }
+
+    // --- 2. Request-body overrides -------------------------------------------
+    // Returns the body to send: unchanged unless an override applies and the body
+    // is a JSON string.
+    function overrideRequestBody(method, url, body, transport) {
+        const tag = transport === 'fetch' ? 'FETCH' : 'XHR';
+        const urlLower = String(url || '').toLowerCase();
+        let next = body;
+        // Model override: force inference_model on POST /chat or /story.
+        if (modelOverride !== null && isGenerationPost(method, url, body) && (urlLower.includes('/chat') || urlLower.includes('/story'))) {
+            console.warn('[SAI Model Override ' + tag + '] Intercepted POST', String(url), '| modelOverride =', modelOverride);
+            if (typeof next === 'string') {
+                try {
+                    const parsed = JSON.parse(next);
+                    console.warn('[SAI Model Override ' + tag + '] Overriding inference_model:', parsed.inference_model, '→', modelOverride);
+                    parsed.inference_model = modelOverride;
+                    next = JSON.stringify(parsed);
+                } catch (e) {
+                    console.warn('[SAI Model Override ' + tag + '] Parse error:', e);
+                }
+            } else {
+                console.warn('[SAI Model Override ' + tag + '] body is not a string:', typeof next);
+            }
+        }
+        // NSFW override: set nsfw_mode on image generation (POST /chat/conversation-image).
+        if (nsfwModeOverride !== null && String(method || '').toUpperCase() === 'POST' &&
+            (urlLower.includes('conversation-image') || urlLower.includes('/image') || urlLower.includes('/generate'))) {
+            debugLog('[NSFW ' + tag + '] Intercepted image generation request:', String(url));
+            if (typeof next === 'string') {
+                try {
+                    const parsed = JSON.parse(next);
+                    debugLog('[NSFW ' + tag + '] Setting nsfw_mode to:', nsfwModeOverride);
+                    parsed.nsfw_mode = nsfwModeOverride;
+                    next = JSON.stringify(parsed);
+                } catch (e) {
+                    debugLog('[NSFW ' + tag + '] Could not parse body for NSFW injection:', e);
+                }
+            }
+        }
+        return next;
+    }
+
+    // --- 3. Message Recovery snapshot ----------------------------------------
+    // parsedBody: the generation request's JSON body. Null when recovery is off or
+    // nothing was typed (a continue or regeneration has message "").
+    function recoverySnapshot(parsedBody, url, transport) {
+        if (!messageRecoveryEnabled || !parsedBody || typeof parsedBody.message !== 'string' || !parsedBody.message.trim()) return null;
+        const snapshot = {
+            message: parsedBody.message,
+            conversationId: parsedBody.conversation_id || null,
+            characterId: parsedBody.character_id || null,
+            url: String(url),
+            capturedAt: Date.now(),
+            transport
+        };
+        debugLog('[MsgRecovery] ' + transport + ' snapshot captured, msg length:', snapshot.message.length);
+        return snapshot;
+    }
+
+    // --- 4. Generation metadata ----------------------------------------------
+    // What the request says about the reply it asks for. The response alone can't
+    // tell a regeneration from a first reply (both carry prev_id), so the regen
+    // signals come from here: continue_chat:true is a regen only with prev_id (see
+    // isRegenContinue); alt_message_id only when nothing was typed (regenAltMessageId).
+    function describeGeneration(parsedBody) {
+        return {
+            model: parsedBody?.inference_model || null,
+            settings: parsedBody?.inference_settings || null,
+            isRegenerationRequested: isRegenContinue(parsedBody),
+            altMessageId: regenAltMessageId(parsedBody),
+            hasUserMessage: typeof parsedBody?.message === 'string' && !!parsedBody.message.trim(),
+            characterId: parsedBody?.character_id || location.pathname.match(/\/(?:chat|story)\/([^/]+)/i)?.[1] || null,
+            sentAt: Date.now()
+        };
+    }
+    // Posts SAI_USER_MESSAGE_SENT / SAI_NEW_MESSAGE for a generation response.
+    // Metadata only: ids, model, settings, times, and a fingerprint of the reply's
+    // opening (never the reply text).
+    function emitGeneration(generation, raw, transport) {
+        const data = generationResponse(raw);
+        if (!data || !data.message || !data.message.id) return;
+        const m = data.message;
+        const messageId = m.id;
+        const createdAt = m.createdAt || m.created_at || null;
+        const conversationId = m.conversation_id || m.conversationId || m.chat_id || data.chat_id || data.conversation_id || null;
+        // prev_id exists for EVERY message (the one before it); it does not mean a
+        // regeneration. is_alternative only comes with GET /messages, so a new reply
+        // is never marked as an alternative here.
+        const prevId = m.prev_id || null;
+        const isAlternative = false;
+        // Model: the engine that answered, the requested one as fallback, or both.
+        const responseModel = data.engine || null;
+        const requestModel = generation.model || m.inference_model || null;
+        const modelDisplay = requestModel && responseModel && requestModel !== responseModel
+            ? `${requestModel} → ${responseModel}` : (responseModel || requestModel || null);
+        const typedSend = generation.hasUserMessage && !generation.isRegenerationRequested && !generation.altMessageId;
+        debugLog('[Stats ' + transport + '] New bot message', messageId, 'prev', prevId, 'conversation', conversationId,
+            '| request model:', requestModel, 'response model:', responseModel);
+        if (typedSend) {
+            window.postMessage({ type: 'SAI_USER_MESSAGE_SENT', timestamp: generation.sentAt, conversationId }, '*');
+        }
+        window.postMessage({
+            type: 'SAI_NEW_MESSAGE',
+            characterId: generation.characterId,
+            messageId,
+            conversationId,
+            model: modelDisplay,
+            settings: generation.settings || m.inference_settings || null,
+            createdAt,
+            role: 'bot',
+            isAlternative,
+            isRegenerationRequested: generation.isRegenerationRequested,
+            altMessageId: altIdForResponse(generation.altMessageId, prevId),
+            prevId,
+            userMessageSentAt: typedSend ? generation.sentAt : null,
+            responseContentLength: typeof m.content === 'string' ? m.content.length : null,
+            responseFingerprint: replyFingerprint(m.content),
+            requestSentAt: generation.sentAt,
+            responseEngine: responseModel
+        }, '*');
+    }
+    const isStreamed = (response) => /text\/event-stream|ndjson/i.test(response.headers.get('content-type') || '');
+    const xhrJSON = (xhr) => xhr.responseType === 'json' ? xhr.response : JSON.parse(xhr.responseText);
+
+    // --- XMLHttpRequest ------------------------------------------------------
     const originalXHROpen = XMLHttpRequest.prototype.open;
     const originalXHRSend = XMLHttpRequest.prototype.send;
-    
+    const originalXHRSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
+
     XMLHttpRequest.prototype.open = function(method, url, ...rest) {
         this._method = method;
         this._url = url;
+        this._saiRequestHeaders = {};
         return originalXHROpen.apply(this, [method, url, ...rest]);
     };
-    
+    XMLHttpRequest.prototype.setRequestHeader = function(header, value) {
+        // Keyed lowercase: header names are case-insensitive on the wire, and SpicyChat's
+        // client sends lowercase ones ('authorization'), so a capitalized lookup never matched.
+        (this._saiRequestHeaders || (this._saiRequestHeaders = {}))[String(header).toLowerCase()] = value;
+        return originalXHRSetRequestHeader.apply(this, [header, value]);
+    };
     XMLHttpRequest.prototype.send = function(body) {
         debugLog('[Stats] XHR send intercepted:', this._method, this._url);
-        
-        // History observations are equivalent on Fetch and XHR.
+        const xhr = this;
+        const requestPagePath = location.pathname;   // the page that asked, for history ownership
+        const headers = this._saiRequestHeaders || {};
+        captureApiHeaders(this._url, (name) => headers[name]);
+        if (isKindeTokenURL(this._url)) this.addEventListener('load', function() {
+            if (this.status !== 200) return;
+            try { captureKindeToken(xhrJSON(this), 'xhr'); }
+            catch (e) { console.warn('[Memories] Could not parse Kinde token response:', e); }
+        }, { once: true });
+
         const history = historyURL(this._method, this._url);
-        const requestPagePath = location.pathname;
         if (history) this.addEventListener('load', function() {
             if (this.status < 200 || this.status >= 300) return;
-            try { emitHistory(this.responseType === 'json' ? this.response : JSON.parse(this.responseText), history, requestPagePath); }
+            try { emitHistory(xhrJSON(this), history, requestPagePath); }
             catch (error) { debugLog('[Stats] History response unavailable:', error.message); }
-        }, {once:true});
+        }, { once: true });
         if (imageMessageURL(this._method, this._url)) this.addEventListener('load', function() {
             if (this.status < 200 || this.status >= 300) return;
-            try { emitImageMessage(this.responseType === 'json' ? this.response : JSON.parse(this.responseText), requestPagePath); }
+            try { emitImageMessage(xhrJSON(this), requestPagePath); }
             catch (error) { debugLog('[Stats] Image message response unavailable:', error.message); }
-        }, {once:true});
+        }, { once: true });
 
-        // Model override: Force inference_model for POST /chat or /story requests
-        if (isGenerationPost(this._method, this._url, body) && modelOverride !== null) {
-            const urlLower = this._url.toLowerCase();
-            if (urlLower.includes('/chat') || urlLower.includes('/story')) {
-                console.warn('[SAI Model Override XHR] Intercepted POST', this._url, '| modelOverride =', modelOverride);
-                try {
-                    if (body && typeof body === 'string') {
-                        const parsedBody = JSON.parse(body);
-                        console.warn('[SAI Model Override XHR] Overriding inference_model:', parsedBody.inference_model, '→', modelOverride);
-                        parsedBody.inference_model = modelOverride;
-                        body = JSON.stringify(parsedBody);
-                    } else {
-                        console.warn('[SAI Model Override XHR] body is not a string:', typeof body, body);
-                    }
-                } catch (e) {
-                    console.warn('[SAI Model Override XHR] Parse error:', e);
-                }
-            }
-        }
-        // Note: no log when modelOverride is null — that's the default/inactive
-        // state and firing a warning on every chat POST was pure noise.
-
-        // POST /chat or /story-chat - new message generation
-        // Story mode may use a different endpoint, so check for both
+        body = overrideRequestBody(this._method, this._url, body, 'xhr');
         const isChatPost = isGenerationPost(this._method, this._url, body);
-
-        // ------------------------------------------------------------------
-        // MESSAGE RECOVERY: snapshot outgoing message text and watch for
-        // failure on this XHR. We do this BEFORE the inference_model branch
-        // below so it works even for requests that don't carry inference
-        // settings (e.g. server-side request shape changes).
-        // ------------------------------------------------------------------
-        // An XHR object can be reused for another send. Detach the previous
-        // send's recovery listeners first so they can never report this send.
-        if (typeof this._saiRecoveryDetach === 'function') this._saiRecoveryDetach();
-
-        if (isChatPost && messageRecoveryEnabled) {
-            try {
-                const parsedForRecovery = (body && typeof body === 'string') ? JSON.parse(body) : null;
-                if (parsedForRecovery && typeof parsedForRecovery.message === 'string' && parsedForRecovery.message.trim()) {
-                    const snapshot = {
-                        message: parsedForRecovery.message,
-                        conversationId: parsedForRecovery.conversation_id || null,
-                        characterId: parsedForRecovery.character_id || null,
-                        url: this._url,
-                        capturedAt: Date.now(),
-                        transport: 'xhr'
-                    };
-                    debugLog('[MsgRecovery] XHR snapshot captured, msg length:', snapshot.message.length);
-
-                    // Failure: HTTP-level errors raise `error`; timeouts raise
-                    // `timeout`; abort raises `abort` (we treat as failure too
-                    // because the user lost the message either way). A `load`
-                    // event with status >= 400 is also a failure.
-                    // Every listener belongs to this one send and is removed on
-                    // `loadend` (fired after load/error/abort/timeout) or when the
-                    // same XHR is sent again.
-                    const xhr = this;
-                    let failureReported = false;
-                    const reportOnce = (reason) => {
-                        if (failureReported) return;
-                        failureReported = true;
-                        emitMessageSendFailed(snapshot, reason);
-                    };
-                    const onError = () => reportOnce('xhr-error');
-                    const onTimeout = () => reportOnce('xhr-timeout');
-                    const onAbort = () => reportOnce('xhr-abort');
-                    const onLoad = () => {
-                        // status 0 happens for CORS preflight failures and
-                        // network-layer rejections that fire `load` instead
-                        // of `error` in some browsers. >=400 is any HTTP error.
-                        if (xhr.status === 0 || xhr.status >= 400) {
-                            reportOnce('xhr-status-' + xhr.status);
-                        }
-                    };
-                    const detach = () => {
-                        xhr.removeEventListener('error', onError);
-                        xhr.removeEventListener('timeout', onTimeout);
-                        xhr.removeEventListener('abort', onAbort);
-                        xhr.removeEventListener('load', onLoad);
-                        xhr.removeEventListener('loadend', detach);
-                        if (xhr._saiRecoveryDetach === detach) xhr._saiRecoveryDetach = null;
-                    };
-                    xhr.addEventListener('error', onError);
-                    xhr.addEventListener('timeout', onTimeout);
-                    xhr.addEventListener('abort', onAbort);
-                    xhr.addEventListener('load', onLoad);
-                    xhr.addEventListener('loadend', detach);
-                    xhr._saiRecoveryDetach = detach;
-                }
-            } catch (e) {
-                // Body wasn't JSON or had unexpected shape — silently skip
-                // recovery for this request rather than disrupting the send.
-                debugLog('[MsgRecovery] XHR body not parseable for recovery snapshot');
-            }
-        }
-
+        let parsedBody = null;
         if (isChatPost) {
+            try { parsedBody = typeof body === 'string' ? JSON.parse(body) : null; }
+            catch (e) { console.error('[Stats] Error parsing chat body:', e); }
+        }
+
+        // Message Recovery. An XHR object can be sent again: detach the previous
+        // send's listeners first so they can never report this send. Every listener
+        // belongs to this one send and goes on `loadend` or the next send.
+        if (typeof this._saiRecoveryDetach === 'function') this._saiRecoveryDetach();
+        const snapshot = isChatPost ? recoverySnapshot(parsedBody, this._url, 'xhr') : null;
+        if (snapshot) {
+            let failureReported = false;
+            const reportOnce = (reason) => {
+                if (failureReported) return;
+                failureReported = true;
+                emitMessageSendFailed(snapshot, reason);
+            };
+            const onError = () => reportOnce('xhr-error');
+            const onTimeout = () => reportOnce('xhr-timeout');
+            const onAbort = () => reportOnce('xhr-abort');   // the message is lost either way
+            const onLoad = () => {
+                // status 0: CORS preflight or network rejections that fire `load`
+                // instead of `error` in some browsers. >= 400: any HTTP error.
+                if (xhr.status === 0 || xhr.status >= 400) reportOnce('xhr-status-' + xhr.status);
+            };
+            const detach = () => {
+                xhr.removeEventListener('error', onError);
+                xhr.removeEventListener('timeout', onTimeout);
+                xhr.removeEventListener('abort', onAbort);
+                xhr.removeEventListener('load', onLoad);
+                xhr.removeEventListener('loadend', detach);
+                if (xhr._saiRecoveryDetach === detach) xhr._saiRecoveryDetach = null;
+            };
+            xhr.addEventListener('error', onError);
+            xhr.addEventListener('timeout', onTimeout);
+            xhr.addEventListener('abort', onAbort);
+            xhr.addEventListener('load', onLoad);
+            xhr.addEventListener('loadend', detach);
+            xhr._saiRecoveryDetach = detach;
+        }
+
+        // Generation stats, bound to this request's own metadata.
+        if (parsedBody) {
             debugLog('[Stats] Intercepted POST to chat/story endpoint:', this._url);
-            try {
-                const parsedBody = JSON.parse(body);
-                
-                // Bind request metadata to this response, not another in-flight
-                // generation or a 30-second global timer.
-                const requestGeneration = {
-                    model: parsedBody.inference_model || null,
-                    settings: parsedBody.inference_settings || null
-                };
-                {
-                    // Capture the POST send timestamp for user message
-                    const userMessageTimestamp = Date.now();
-                    const requestCharacterId = parsedBody.character_id || location.pathname.match(/\/(?:chat|story)\/([^/]+)/i)?.[1] || null;
-
-                    // Capture regeneration signals from the REQUEST body. The
-                    // response payload alone can't distinguish regenerations
-                    // from first-time replies (both carry prev_id), so we read
-                    // them from the request and close over them in the load
-                    // handler. continue_chat:true is a regen only with prev_id (see
-                    // isRegenContinue); without one it's a continue. alt_message_id
-                    // only means a regen when no message was typed: a typed send
-                    // made right after a regeneration also carries it, naming the
-                    // reply version being answered. That send is a new message.
-                    const isRegenerationRequested = isRegenContinue(parsedBody);
-                    const altMessageIdFromRequest = regenAltMessageId(parsedBody);
-
-                    // Listen for the response
-                    const generationXHR = this;
-                    const onGenerationLoad = function() {
-                        debugLog('[Stats] POST response received');
-                        try {
-                            if (this.status < 200 || this.status >= 300) return;
-                            const response = generationResponse(this.responseType === 'json' ? this.response : JSON.parse(this.responseText));
-                            if (!response) return;
-                            debugLog('[Stats] POST response structure - top-level keys:', Object.keys(response));
-                            
-                            // Handle bot message (response.message)
-                            if (response.message && response.message.id) {
-                                const messageId = response.message.id;
-                                const createdAt = response.message.createdAt || response.message.created_at || null;
-                                const conversationId = response.message.conversation_id || response.message.conversationId || response.message.chat_id || response.chat_id || response.conversation_id || null;
-                                
-                                // Check if this is a regeneration (alternative message)
-                                // IMPORTANT: prev_id exists for ALL messages (points to preceding message in conversation)
-                                // It does NOT indicate a regeneration! The API only sets is_alternative in GET /messages responses.
-                                // 
-                                // We can only detect regenerations at POST time by checking the request:
-                                // - continue_chat: true with empty message = regeneration/continue
-                                // - alt_message_id present = regenerating a specific alternative
-                                //
-                                // For now, we'll be conservative and NOT mark anything as alternative at POST time.
-                                // The SAI_MESSAGES_LOADED handler will correctly identify alternatives when the full
-                                // message list is loaded with is_alternative flags.
-                                const prevId = response.message.prev_id || null;
-                                const isAlternative = false; // Cannot reliably detect at POST time - let GET /messages handle it
-                                
-                                debugLog('[Stats XHR] ========== NEW BOT MESSAGE ==========');
-                                debugLog('[Stats XHR] Bot message ID:', messageId);
-                                debugLog('[Stats XHR] Raw response.message.createdAt:', response.message.createdAt);
-                                debugLog('[Stats XHR] Extracted createdAt value:', createdAt);
-                                debugLog('[Stats XHR] createdAt type:', typeof createdAt);
-                                debugLog('[Stats XHR] createdAt as Date:', createdAt);
-                                debugLog('[Stats XHR] Is regeneration:', isAlternative, '(always false at POST time - see comment above)');
-                                debugLog('[Stats XHR] Previous message ID:', prevId);
-                                debugLog('[Stats XHR] =======================================');
-                                
-                                // Extract model info - use response.engine first (actual model used)
-                                // Fall back to this request’s requested model
-                                const responseModel = response.engine || null;
-                                const requestModel = requestGeneration.model || response.message.inference_model || null;
-                                
-                                // Build model display string
-                                let modelDisplay;
-                                if (requestModel && responseModel && requestModel !== responseModel) {
-                                    modelDisplay = `${requestModel} → ${responseModel}`;
-                                } else if (responseModel) {
-                                    modelDisplay = responseModel;
-                                } else if (requestModel) {
-                                    modelDisplay = requestModel;
-                                } else {
-                                    modelDisplay = null;
-                                }
-                                
-                                debugLog('[Stats] Request model:', requestModel, 'Response model:', responseModel, 'Display:', modelDisplay);
-                            debugLog('[Stats XHR] About to postMessage with createdAt:', createdAt);
-                                
-                                // Extract content length for short response detection
-                                const responseContent = response.message.content;
-                                debugLog('[Stats XHR] Response content length:', typeof responseContent === 'string' ? responseContent.length : null);
-                                
-                                if (typeof parsedBody.message === 'string' && parsedBody.message.trim() && !isRegenerationRequested && !altMessageIdFromRequest) {
-                                    window.postMessage({ type: 'SAI_USER_MESSAGE_SENT', timestamp: userMessageTimestamp, conversationId }, '*');
-                                }
-                                // Send to content script
-                                window.postMessage({
-                                    type: 'SAI_NEW_MESSAGE',
-                                    characterId: requestCharacterId,
-                                    messageId: messageId,
-                                    conversationId: conversationId,
-                                    model: modelDisplay,
-                                    settings: requestGeneration.settings || response.message.inference_settings || null,
-                                    createdAt: createdAt,
-                                    role: 'bot',
-                                    isAlternative: isAlternative,
-                                    isRegenerationRequested: isRegenerationRequested,
-                                    altMessageId: altIdForResponse(altMessageIdFromRequest, prevId),
-                                    prevId: prevId,
-                                    userMessageSentAt: typeof parsedBody.message === 'string' && parsedBody.message.trim() && !isRegenerationRequested && !altMessageIdFromRequest ? userMessageTimestamp : null,
-                                    responseContentLength: typeof responseContent === 'string' ? responseContent.length : null,
-                                    responseFingerprint: replyFingerprint(responseContent),
-                                    requestSentAt: userMessageTimestamp,
-                                    responseEngine: responseModel
-                                }, '*');
-                                
-                            }
-                            
-                        } catch (e) {
-                            console.error('[Stats] Error parsing chat response:', e);
-                        }
-                    };
-                    generationXHR.addEventListener('load', onGenerationLoad, { once: true });
-                    generationXHR.addEventListener('loadend', () => generationXHR.removeEventListener('load', onGenerationLoad), { once: true });
-                }
-            } catch (e) {
-                console.error('[Stats] Error parsing chat body:', e);
-            }
+            const generation = describeGeneration(parsedBody);
+            const onGenerationLoad = function() {
+                if (this.status < 200 || this.status >= 300) return;
+                try { emitGeneration(generation, xhrJSON(this), 'XHR'); }
+                catch (e) { console.error('[Stats] Error parsing chat response:', e); }
+            };
+            xhr.addEventListener('load', onGenerationLoad, { once: true });
+            xhr.addEventListener('loadend', () => xhr.removeEventListener('load', onGenerationLoad), { once: true });
         }
-        
-        // Intercept image generation requests to inject NSFW mode override
-        // The endpoint is: POST /chat/conversation-image with field "nsfw_mode"
-        if (this._method === 'POST' && this._url && nsfwModeOverride !== null) {
-            const urlLower = this._url.toLowerCase();
-            if (urlLower.includes('conversation-image') || urlLower.includes('/image') || urlLower.includes('/generate')) {
-                debugLog('[NSFW] Intercepted image generation request:', this._url);
-                try {
-                    if (body && typeof body === 'string') {
-                        const parsedBody = JSON.parse(body);
-                        // Set nsfw_mode - this is the field used by SpicyChat API
-                        debugLog('[NSFW] Modifying request body, setting nsfw_mode to:', nsfwModeOverride);
-                        parsedBody.nsfw_mode = nsfwModeOverride;
-                        body = JSON.stringify(parsedBody);
-                        debugLog('[NSFW] Modified body:', body);
-                    }
-                } catch (e) {
-                    debugLog('[NSFW] Could not parse body for NSFW injection:', e);
-                }
-            }
-        }
-        
+
         return originalXHRSend.apply(this, [body]);
     };
-    
-    // Also intercept fetch as backup
+
+    // --- fetch ---------------------------------------------------------------
     const originalFetch = window.fetch;
     window.fetch = async function(...args) {
         let [url, options] = args;
-        
-        debugLog('[Stats] Fetch intercepted:', typeof url === 'string' ? url : url?.toString(), options?.method || 'GET');
-        
-        // Model override: Force inference_model for POST /chat or /story requests (fetch version)
-        const urlString = typeof url === 'string' ? url : url?.toString();
-        if (isGenerationPost(options?.method, urlString, options?.body) && modelOverride !== null) {
-            const urlLower = urlString.toLowerCase();
-            if (urlLower.includes('/chat') || urlLower.includes('/story')) {
-                console.warn('[SAI Model Override FETCH] Intercepted POST', urlString, '| modelOverride =', modelOverride);
-                try {
-                    if (options.body && typeof options.body === 'string') {
-                        const parsedBody = JSON.parse(options.body);
-                        console.warn('[SAI Model Override FETCH] Overriding inference_model:', parsedBody.inference_model, '→', modelOverride);
-                        parsedBody.inference_model = modelOverride;
-                        options = { ...options, body: JSON.stringify(parsedBody) };
-                        args = [url, options];
-                    } else {
-                        console.warn('[SAI Model Override FETCH] body is not a string:', typeof options?.body);
-                    }
-                } catch (e) {
-                    console.warn('[SAI Model Override FETCH] Parse error:', e);
-                }
-            }
-        }
-        // Note: no log when modelOverride is null — that's the default/inactive
-        // state and firing a warning on every chat POST was pure noise.
+        const isRequest = typeof Request !== 'undefined' && url instanceof Request;
+        const urlString = isRequest ? url.url : (typeof url === 'string' ? url : url?.toString());
+        const method = options?.method || (isRequest ? url.method : 'GET');
+        debugLog('[Stats] Fetch intercepted:', urlString, method);
+        const requestPagePath = location.pathname;   // the page that asked, for history ownership
 
-        // Intercept image generation requests to inject NSFW mode override (fetch version)
-        // The endpoint is: POST /chat/conversation-image with field "nsfw_mode"
-        if (options && options.method === 'POST' && urlString && nsfwModeOverride !== null) {
-            const urlLower = urlString.toLowerCase();
-            if (urlLower.includes('conversation-image') || urlLower.includes('/image') || urlLower.includes('/generate')) {
-                debugLog('[NSFW FETCH] Intercepted image generation request:', urlString);
-                try {
-                    if (options.body && typeof options.body === 'string') {
-                        const parsedBody = JSON.parse(options.body);
-                        // Set nsfw_mode - this is the field used by SpicyChat API
-                        debugLog('[NSFW FETCH] Modifying request body, setting nsfw_mode to:', nsfwModeOverride);
-                        parsedBody.nsfw_mode = nsfwModeOverride;
-                        options = { ...options, body: JSON.stringify(parsedBody) };
-                        args = [url, options];
-                        debugLog('[NSFW FETCH] Modified body');
-                    }
-                } catch (e) {
-                    debugLog('[NSFW FETCH] Could not parse body for NSFW injection:', e);
-                }
-            }
-        }
-        
-        // Capture timestamp when POST /chat is sent
-        let userMessageTimestamp = null;
-        // Regeneration signals parsed from the request body — see XHR path for
-        // the full rationale. These travel down to the response handler so we
-        // can attach authoritative regen flags to the SAI_NEW_MESSAGE event.
-        let isRegenerationRequested = false;
-        let altMessageIdFromRequest = null;
+        // The headers fetch actually sends: init.headers replaces a Request's headers
+        // as a whole, so pick one set and never mix names from both.
+        const sentHeaders = options && options.headers != null ? options.headers : (isRequest ? url.headers : null);
+        captureApiHeaders(urlString, (name) => readHeaderCI(sentHeaders, name));
 
-        // POST /chat or /story via fetch
-        const fetchMethod = options?.method || (url instanceof Request ? url.method : 'GET');
-        const fetchRequestURL = url instanceof Request ? url.url : url;
-        const requestPagePath = location.pathname; // the page that asked, for history ownership
-        let isFetchChatPost = isGenerationCandidate(fetchMethod, fetchRequestURL);
-        let requestGeneration = { model: null, settings: null };
-        let hasUserMessage = false;
+        // Overrides only touch a string body passed in init (a Request's body is left alone).
+        if (options && typeof options.body === 'string') {
+            const body = overrideRequestBody(options.method, urlString, options.body, 'fetch');
+            if (body !== options.body) { options = { ...options, body }; args = [url, options]; }
+        } else if (options) {
+            overrideRequestBody(options.method, urlString, options.body, 'fetch');   // logs "not a string"
+        }
+
         let requestBody = null;
-        if (isFetchChatPost) {
+        let isChatPost = isGenerationCandidate(method, urlString);
+        if (isChatPost) {
             try {
                 if (typeof options?.body === 'string') requestBody = JSON.parse(options.body);
-                else if (url instanceof Request && options?.body == null) requestBody = await url.clone().json();
+                else if (isRequest && options?.body == null) requestBody = await url.clone().json();
             } catch (_) { /* Never consume or alter the original request body. */ }
         }
+        isChatPost = isGenerationPost(method, urlString, requestBody);
+        const snapshot = isChatPost ? recoverySnapshot(requestBody, urlString, 'fetch') : null;
+        const generation = isChatPost ? describeGeneration(requestBody) : null;
 
-        isFetchChatPost = isGenerationPost(fetchMethod, fetchRequestURL, requestBody);
-
-        // Message Recovery snapshot (fetch path) — see XHR path for the full
-        // rationale. We hold the snapshot in this closure and only persist it
-        // on failure (originalFetch throws, or returns !response.ok).
-        let recoverySnapshot = null;
-        if (isFetchChatPost && messageRecoveryEnabled) {
-            try {
-                if (requestBody) {
-                    const parsedForRecovery = requestBody;
-                    if (typeof parsedForRecovery.message === 'string' && parsedForRecovery.message.trim()) {
-                        recoverySnapshot = {
-                            message: parsedForRecovery.message,
-                            conversationId: parsedForRecovery.conversation_id || null,
-                            characterId: parsedForRecovery.character_id || null,
-                            url: urlString,
-                            capturedAt: Date.now(),
-                            transport: 'fetch'
-                        };
-                        debugLog('[MsgRecovery] Fetch snapshot captured, msg length:', recoverySnapshot.message.length);
-                    }
-                }
-            } catch (e) {
-                debugLog('[MsgRecovery] Fetch body not parseable for recovery snapshot');
-            }
-        }
-
-        const requestCharacterId = requestBody?.character_id || location.pathname.match(/\/(?:chat|story)\/([^/]+)/i)?.[1] || null;
-        if (isFetchChatPost) {
-            userMessageTimestamp = Date.now();
-            if (requestBody) {
-                isRegenerationRequested = isRegenContinue(requestBody);
-                altMessageIdFromRequest = regenAltMessageId(requestBody);
-                hasUserMessage = typeof requestBody.message === 'string' && !!requestBody.message.trim();
-                requestGeneration = { model: requestBody.inference_model || null, settings: requestBody.inference_settings || null };
-            }
-        }
-
-        // Call original fetch
-        // Wrapped to detect message-send failures for the recovery feature:
-        //   - originalFetch throws (network error, CORS error, abort)
-        //   - originalFetch returns a Response with response.ok === false
-        // In either case, if we have a recoverySnapshot we hand it off to the
-        // content script for persistence. The throw is re-raised so site code
-        // continues to see exactly the same error it would have seen otherwise.
+        // Recovery: a throw (network, CORS, abort) or a !ok response. The throw is
+        // re-raised so SpicyChat sees exactly what it would have seen.
         let response;
         try {
             response = await originalFetch.apply(this, args);
         } catch (err) {
-            if (recoverySnapshot) {
-                emitMessageSendFailed(recoverySnapshot, 'fetch-throw');
-            }
+            if (snapshot) emitMessageSendFailed(snapshot, 'fetch-throw');
             throw err;
         }
-        if (recoverySnapshot && response && !response.ok) {
-            emitMessageSendFailed(recoverySnapshot, 'fetch-status-' + response.status);
-        }
+        if (snapshot && response && !response.ok) emitMessageSendFailed(snapshot, 'fetch-status-' + response.status);
 
-        const history = !options?.__saiExportRead && historyURL(fetchMethod, fetchRequestURL);
-        if (history && response.ok && !/text\/event-stream|ndjson/i.test(response.headers.get('content-type') || '')) {
+        // Read copies of the response in the background: the native Response goes
+        // back to SpicyChat at once, so a slow or long-lived body never delays it.
+        if (isKindeTokenURL(urlString)) {
+            try { response.clone().json().then(data => captureKindeToken(data, 'fetch')).catch(() => {}); } catch (_) {}
+        }
+        const history = !options?.__saiExportRead && historyURL(method, urlString);
+        if (history && response.ok && !isStreamed(response)) {
             try { response.clone().json().then(data => emitHistory(data, history, requestPagePath)).catch(() => {}); } catch (_) {}
         }
-        if (imageMessageURL(fetchMethod, fetchRequestURL) && response.ok) {
+        if (imageMessageURL(method, urlString) && response.ok) {
             try { response.clone().json().then(data => emitImageMessage(data, requestPagePath)).catch(() => {}); } catch (_) {}
         }
-
-        // Observe response metadata off the caller's path: the native Response is
-        // returned immediately and a clone's body is read in the background, so a
-        // slow or long-lived body never delays SpicyChat's own code.
-        void (async () => {
-            // Check response for message ID
-            if (isFetchChatPost && response.ok && !/text\/event-stream|ndjson/i.test(response.headers.get('content-type') || '')) {
-                try {
-                    const data = generationResponse(await response.clone().json());
-                    if (!data) return;
-                
-                    if (data.message && data.message.id) {
-                        const messageId = data.message.id;
-                        const createdAt = data.message.createdAt || data.message.created_at || null;
-                        const conversationId = data.message.conversation_id || data.message.conversationId || data.message.chat_id || data.chat_id || data.conversation_id || null;
-                    
-                        // Check if this is a regeneration (alternative message)
-                        // IMPORTANT: prev_id exists for ALL messages (points to preceding message in conversation)
-                        // It does NOT indicate a regeneration! See detailed comment in XHR handler above.
-                        const prevId = data.message.prev_id || null;
-                        const isAlternative = false; // Cannot reliably detect at POST time - let GET /messages handle it
-                    
-                        debugLog('[Stats FETCH] Is regeneration:', isAlternative, '(always false at POST time)');
-                        debugLog('[Stats FETCH] Previous message ID:', prevId);
-                    
-                        // Extract model info - use response.engine first (actual model used)
-                        // Fall back to this request’s requested model
-                        const responseModel = data.engine || null;
-                        const requestModel = requestGeneration.model || data.message.inference_model || null;
-                    
-                        // Build model display string
-                        let modelDisplay;
-                        if (requestModel && responseModel && requestModel !== responseModel) {
-                            modelDisplay = `${requestModel} → ${responseModel}`;
-                        } else if (responseModel) {
-                            modelDisplay = responseModel;
-                        } else if (requestModel) {
-                            modelDisplay = requestModel;
-                        } else {
-                            modelDisplay = null;
-                        }
-                    
-                        // Get settings from this request if available
-                        const settings = requestGeneration.settings || data.message.inference_settings || null;
-                    
-                        debugLog('[Stats] Got message ID from fetch response:', messageId, 'conversation:', conversationId);
-                        debugLog('[Stats] Request model:', requestModel, 'Response model:', responseModel, 'Display:', modelDisplay);
-                    
-                        if (hasUserMessage && !isRegenerationRequested && !altMessageIdFromRequest) {
-                            window.postMessage({ type: 'SAI_USER_MESSAGE_SENT', timestamp: userMessageTimestamp, conversationId }, '*');
-                        }
-                        // Send to content script - even if we don't have full settings, send what we have
-                        // This ensures the message timestamp is captured
-                        window.postMessage({
-                            type: 'SAI_NEW_MESSAGE',
-                            characterId: requestCharacterId,
-                            messageId: messageId,
-                            conversationId: conversationId,
-                            model: modelDisplay,
-                            settings: settings,
-                            createdAt: createdAt,
-                            role: 'bot',
-                            isAlternative: isAlternative,
-                            isRegenerationRequested: isRegenerationRequested,
-                            altMessageId: altIdForResponse(altMessageIdFromRequest, prevId),
-                            prevId: prevId,
-                            userMessageSentAt: hasUserMessage && !isRegenerationRequested && !altMessageIdFromRequest ? userMessageTimestamp : null,
-                            responseContentLength: typeof data.message.content === 'string' ? data.message.content.length : null,
-                            responseFingerprint: replyFingerprint(data.message.content),
-                            requestSentAt: userMessageTimestamp,
-                            responseEngine: responseModel
-                        }, '*');
-                    
-                    }
-                } catch (e) {
-                    // Response might not be JSON, that's OK
-                }
-            }
-        })().catch(() => {});
-        
+        if (generation && response.ok && !isStreamed(response)) {
+            try { response.clone().json().then(data => emitGeneration(generation, data, 'FETCH')).catch(() => {}); } catch (_) {}
+        }
         return response;
     };
     

@@ -59,13 +59,26 @@ extension/
 │                           #   build-spicychat.sh picks each by manifest_version)
 ├── background.js           # Background page (MV2) / service worker (MV3): stats database
 │                           #   (IndexedDB), Google sign-in, Drive sync, install/update events
-├── content.js              # Main content script: UI, settings, features, export
+├── content.js              # Main content script, loaded last: page setup, stats, sidebar,
+│                           #   profiles, observers. Shares functions with the feature
+│                           #   scripts below through globalThis.SAI
+├── settings-dialog.js      # Toolkit settings dialog (all tabs)
+├── chat-export.js          # Chat export: JSON / HTML, iOS save sheet
+├── changelog-ui.js         # What's New and changelog dialogs
+├── drive-ui.js             # Drive sign-in prompt and Drive UI events
+├── message-recovery.js     # Recover button on SpicyChat's error banner
+├── nsfw-toggle.js          # NSFW mode toolbar toggle
+├── auto-story.js           # Auto Story mode toggle
 ├── storage-wrapper.js      # browser.storage.local wrapper (cross-browser)
 ├── settings-schema.js      # Every setting's default, type/range check, backup and Drive
 │                           #   sync membership (SAISettings); shared by page, background, popup
 ├── extension-api.js        # Promise-based messaging/tab helpers for every browser (SAIExt)
-├── xhr-intercept.js        # Page-world script: observes chat traffic for stats and recovery
+├── spicychat-dom.js        # How SpicyChat's own page is recognised (SAIDom): native panels,
+│                           #   chat message rows, the message box, route changes
+├── xhr-intercept.js        # Page-world network layer: the only fetch/XHR wrappers. Stats
+│                           #   metadata, Message Recovery, model/NSFW overrides, API headers
 ├── page-context.js         # Page-world script: export pagination, Memories, debug helpers
+│                           #   (getSpicyApiHeaders builds their request headers)
 ├── bridge.html / bridge.js # Debug Mode bridge to the stats database
 ├── popup.html / .js / .css # Toolbar popup
 ├── changelog.json          # Release notes shown in the update modal

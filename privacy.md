@@ -69,6 +69,7 @@ The extension observes certain API responses within your browser (such as `GET /
 - roles (bot/user) and related message metadata
 - NSFW mode state (if toggled by the user)
 - Exported chat data (when user initiates export)
+- SpicyChat's own request headers, including your SpicyChat sign-in token, kept in the page's memory only so that chat export and Memories refresh can read your chats from SpicyChat's API as you. They are never stored, never passed to the extension's storage, and never sent anywhere except back to SpicyChat's own API
 
 This observation occurs **only within your local browser environment**.
 The extension does **not** transmit, log, or send any data externally, except as described in section 1.5 (Drive Sync, opt-in).

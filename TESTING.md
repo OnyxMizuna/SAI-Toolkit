@@ -696,3 +696,88 @@ The **iOS**-marked steps above, gathered for a phone-only run:
       the page's stats refresh, and a revoked Google access shows the sign-in
       notice (these broadcasts now go through extension-api.js)
 
+
+## 1.3.8 checks — content script split (refactor step 3)
+
+`content.js` now loads last, after seven feature scripts that only define
+functions: `settings-dialog.js`, `chat-export.js`, `changelog-ui.js`,
+`drive-ui.js`, `message-recovery.js`, `nsfw-toggle.js`, `auto-story.js`. They
+share functions and settings with `content.js` through `globalThis.SAI`. A name
+that wasn't wired up shows as a `TypeError: SAI.… is not a function` or
+`undefined` in the console, so keep the console open for these checks.
+
+- [ ] **Load** in Firefox (MV2), Chrome (MV3) and Orion: no console errors; in
+      the content-script console `Object.keys(SAI).length` is 67
+- [ ] **Settings dialog** (toolbar and mobile buttons): every tab opens; change
+      a setting on each tab and Save & Refresh keeps it; What's New opens from
+      the dialog
+- [ ] **Settings dialog → Debug Mode**: log filters, Check background, Restart
+      background page and the bridge checkbox still work
+- [ ] **Settings dialog, Drive**: Sync Now updates "Last synced"; close the
+      dialog, change `driveLastSync` (or run a sync from the popup) and the
+      console shows no errors from the closed dialog
+- [ ] **Chat export**: JSON and HTML both download; on iOS the save sheet
+      appears
+- [ ] **What's New** appears after an update (bump `lastSeenVersion` down in
+      extension storage and reload), and the changelog history opens
+- [ ] **Drive sign-in prompt**: revoke the toolkit in your Google account, run
+      a sync, and the sign-in prompt appears
+- [ ] **Message Recovery**: with the feature on, a failed send shows the
+      Recover button, and it appears even when the error banner is already on
+      screen when the failure is saved
+- [ ] **NSFW toggle**: the toolbar button matches SpicyChat's NSFW setting
+      after a page load and after changing it in SpicyChat's own menu
+- [ ] **Auto Story** toggle starts and stops in Story Mode
+
+## 1.3.8 checks — one network layer (refactor step 4)
+
+`xhr-intercept.js` now holds the page's only fetch and XHR wrappers;
+`page-context.js` no longer wraps them, and builds the headers for chat export
+and Memories refresh with one `getSpicyApiHeaders()`.
+
+- [ ] **Stats**: a typed message, Continue, a regeneration and a generated
+      image all get stats; a reload keeps them (both transports go through the
+      same code now)
+- [ ] **Chat export** (JSON and HTML) works while signed in, including right
+      after a page load before you've sent anything
+- [ ] **Memories refresh** (the refresh button in the Memories panel) loads the
+      memories while signed in
+- [ ] **Model override** (generation profiles) and the **NSFW toggle** still
+      change the requests: with Debug Mode on, the console shows
+      `[SAI Model Override …] Overriding inference_model` / `[NSFW …]`
+- [ ] **Message Recovery**: block `prod.nd-api.com` in DevTools, send a
+      message, and the Recover button brings the text back
+- [ ] In the page console (top frame), `window.__lastAuthHeaders` has an
+      `Authorization` entry after the chat loads
+
+## 1.3.8 checks — shared page detection (refactor step 4, spicychat-dom.js)
+
+How the toolkit recognises SpicyChat's Generation Settings and Memories
+windows, chat message rows, the message box and page changes now lives in one
+file. In the content-script console, `SAIDom` exists and
+`SAIDom.findNativePanel('memories')` returns the Memories window while it's open.
+
+- [ ] **Sidebar Layout**: Generation Settings and Memories still dock to the
+      sidebar; another SpicyChat window (Select a Model, image settings) still
+      opens normally in the middle
+- [ ] **Generation Settings looks like Memories**: a floating card 12px from
+      the top, right and bottom edges, rounded with a border and shadow, and
+      the chat behind it is **not** blurred or dimmed. Check Dark and Light
+      mode — its background and border should match the Memories card; the
+      chat's scrollbar stays visible to the left of either panel
+- [ ] **Both open**: Generation Settings on top (40%), Memories below (60%),
+      12px gap, both still scroll; closing either one returns the other to
+      full height
+- [ ] **Compact Generation Settings**: the descriptions are still hidden in
+      Generation Settings and nowhere else
+- [ ] **Memories**: the refresh button appears when Memories opens, including
+      when it's already open on page load; auto-refresh stops when it closes
+- [ ] **Memories with another window open**: open Memories while Generation
+      Settings is open too — the refresh button still appears (it didn't before)
+- [ ] **Generation profiles**: saving and applying a profile still reads and
+      writes the Generation Settings window
+- [ ] **Changing chats** (in-app link, no reload): stats keep appearing in the
+      new chat, Sidebar Layout follows the page, Hide "For You" follows the page
+- [ ] **NSFW toggle** in image settings is still found
+- [ ] **Recover button** still puts the message back in the message box
+- [ ] Reply versions (`2/3`): switching versions still updates stats

@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.3.8",
+    "date": "December 19, 2026",
+    "features": [
+      "Behind the scenes: the toolkit's code is split into smaller files, so future fixes are easier and safer to make",
+      "The NSFW button now follows SpicyChat's own NSFW setting when it changes",
+      "The Recover button now shows up even if SpicyChat's error banner appeared first",
+      "The Memories refresh button now shows up even when another SpicyChat window is open at the same time",
+      "Sidebar Layout: Generation Settings is now a floating panel that matches Memories, and no longer blurs the chat behind it"
+    ]
+  },
+  {
     "version": "1.3.7",
     "date": "December 19, 2026",
     "features": [
