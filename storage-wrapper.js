@@ -110,6 +110,20 @@ const storage = {
     },
 
     /**
+     * Set multiple values in one write and REPORT failure (unlike setMultiple,
+     * which only logs). Use for user-initiated saves and migrations, where the
+     * caller must not claim success or record completion after a failed write.
+     * @param {Object} items - Object with key-value pairs
+     * @returns {Promise<void>} Rejects if the write did not happen
+     */
+    async setMultipleChecked(items) {
+        if (!isContextValid()) {
+            throw new Error('Extension context invalidated — reload the page and try again');
+        }
+        await storageAPI.storage.local.set(items);
+    },
+
+    /**
      * Remove a value from storage
      * @param {string} key - Storage key
      * @returns {Promise<void>}

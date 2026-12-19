@@ -106,6 +106,19 @@ let driveAuthErrorMessage = null;
 // Callback to push sync progress updates into the settings modal UI when it's open
 let syncProgressCallback = null;
 
+// Drive UI events from the background (sync complete, sign-in required, signed in) need
+// helpers that live inside initializeMainCode(). The runtime listener is registered at
+// top level, so it hands them to this handler once init has set it, and queues them before.
+let saiDriveUiHandler = null;
+const saiEarlyDriveEvents = [];
+function dispatchDriveUiEvent(message) {
+    if (saiDriveUiHandler) { saiDriveUiHandler(message); return; }
+    // Only the latest event of each type matters (e.g. one sign-in prompt).
+    const i = saiEarlyDriveEvents.findIndex(m => m.type === message.type);
+    if (i !== -1) saiEarlyDriveEvents.splice(i, 1);
+    saiEarlyDriveEvents.push(message);
+}
+
 // Load debug filters from storage
 if (typeof storage !== 'undefined' && storage.get) {
     storage.get('debugLogFilters').then(filters => {
@@ -263,13 +276,10 @@ if (runtimeAPI && runtimeAPI.runtime && runtimeAPI.runtime.onMessage) {
 // ---------------------------------------------------------------------------
 // Settles with an error after `ms`, so a call whose other side froze can't hang
 // the caller forever. (The original promise is left to settle on its own.)
+// SAIExt (extension-api.js) is loaded before this file; these two keep their old names and
+// signatures for the ~100 call sites.
 function withTimeout(promise, ms, label) {
-    if (!ms) return promise;
-    let timer;
-    return Promise.race([
-        promise,
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + ' timed out after ' + ms + ' ms')), ms); })
-    ]).finally(() => clearTimeout(timer));
+    return SAIExt.withDeadline(promise, ms, label);
 }
 
 // timeoutMs: optional time limit. Orion can SUSPEND the background page mid-call:
@@ -277,25 +287,8 @@ function withTimeout(promise, ms, label) {
 // only this (foreground) side can give up. Large one-off ops (export, import merge)
 // pass no limit because they can legitimately take a while.
 function sendStatsMessage(type, payload, _retries = 1, timeoutMs = 0) {
-    const call = new Promise((resolve, reject) => {
-        try {
-            runtimeAPI.runtime.sendMessage({ type, ...(payload || {}) }, (res) => {
-                const err = runtimeAPI.runtime.lastError;
-                if (err) {
-                    if (_retries > 0 && err.message && err.message.includes('Could not establish connection')) {
-                        setTimeout(() => sendStatsMessage(type, payload, _retries - 1).then(resolve).catch(reject), 300);
-                    } else {
-                        reject(new Error(err.message));
-                    }
-                } else {
-                    resolve(res);
-                }
-            });
-        } catch (e) {
-            reject(e);
-        }
-    });
-    return withTimeout(call, timeoutMs, type);
+    // retries: only when nothing was listening (background starting up), never after delivery.
+    return SAIExt.sendRuntime({ type, ...(payload || {}) }, { retries: _retries, retryDelayMs: 300, timeoutMs });
 }
 
 // ---------------------------------------------------------------------------
@@ -304,13 +297,19 @@ function sendStatsMessage(type, payload, _retries = 1, timeoutMs = 0) {
 // backgrounded. A suspended page never answers at all, so "fall back when the
 // save fails" isn't enough: the save just hangs and the record is lost with the
 // tab. So every record is written HERE FIRST (storage.local, served by the
-// browser, no background page needed) as { [messageId]: record }, then sent to
-// the background, and removed only once the background confirms. Anything left
-// is retried on load, periodically, when the tab returns to the foreground, and
-// after any confirmed save. Replaying is safe to repeat: the store merges by
-// messageId (idbMergePut).
+// browser, no background page needed), then sent to the background, and removed
+// only once the background confirms. Anything left is retried on load,
+// periodically, when the tab returns to the foreground, and after any confirmed
+// save. Replaying is safe to repeat: the store merges by messageId (idbMergePut).
+//
+// Each record is its OWN storage key (STATS_HELD_PREFIX + messageId). The list
+// used to be one shared object rewritten on every save, so two tabs saving while
+// the background was down could each overwrite the other's record, and a failed
+// read was treated as "empty" and the next write replaced the whole backlog.
+// Per-record keys make every save and release touch only that message.
 // ---------------------------------------------------------------------------
-const STATS_HOLD_KEY = 'pendingStatsRecords';
+const STATS_HOLD_KEY = 'pendingStatsRecords';     // legacy single-object list (migrated on load)
+const STATS_HELD_PREFIX = 'pendingStat:';
 const STATS_HOLD_MAX = 2000;          // oldest are dropped beyond this (~300 KB worst case)
 const STATS_RECORD_FIELDS = ['model', 'max_tokens', 'temperature', 'top_p', 'top_k', 'role'];
 const STATS_PUT_TIMEOUT_MS = 8000;    // background must confirm a save within this
@@ -320,9 +319,8 @@ const STATS_HOLD_RETRY_MS = 60000;
 let _heldStatsMayExist = true;        // unknown until first read
 let _heldStatsFlushing = null;
 
-// Every read-modify-write of the holding list goes through this chain, so a save
-// and a flush running at the same time can't overwrite each other's update.
-// (Two TABS saving in the same instant can still race; that window is tiny.)
+// In-tab serialisation of holding-list read-modify-writes (a save and a release of
+// the SAME message). Cross-tab safety comes from the per-record keys.
 let _heldStatsLock = Promise.resolve();
 function withHeldStatsLock(fn) {
     const run = _heldStatsLock.catch(() => {}).then(fn);
@@ -330,27 +328,100 @@ function withHeldStatsLock(fn) {
     return run;
 }
 
-async function readHeldStats() {
-    try {
-        const got = await withTimeout(runtimeAPI.storage.local.get(STATS_HOLD_KEY), STATS_HOLD_IO_TIMEOUT_MS, 'holding list read');
-        const v = got && got[STATS_HOLD_KEY];
-        return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
-    } catch (_) {
-        return {};
+const heldStorage = {
+    get: (keys) => withTimeout(runtimeAPI.storage.local.get(keys), STATS_HOLD_IO_TIMEOUT_MS, 'holding list read'),
+    set: (obj) => withTimeout(runtimeAPI.storage.local.set(obj), STATS_HOLD_IO_TIMEOUT_MS, 'holding list write'),
+    remove: (keys) => withTimeout(runtimeAPI.storage.local.remove(keys), STATS_HOLD_IO_TIMEOUT_MS, 'holding list clear')
+};
+
+// Every park writes a NEW key (pendingStat:<messageId>|<nonce>) that is never rewritten,
+// and a delivery removes exactly the keys it sent. Two tabs parking or releasing the same
+// message therefore can't overwrite or delete each other's copy. Copies of one message
+// are folded together (oldest first, newer fields win) when read.
+const newHeldKey = (messageId) => STATS_HELD_PREFIX + messageId + '|' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+// Only the holding-list keys, without pulling unrelated (possibly multi-MB) values out of
+// storage where the browser can list keys on their own.
+async function readHeldRaw() {
+    const local = runtimeAPI.storage.local;
+    if (typeof local.getKeys === 'function') {
+        const keys = (await withTimeout(local.getKeys(), STATS_HOLD_IO_TIMEOUT_MS, 'holding list keys'))
+            .filter(k => k === STATS_HOLD_KEY || k.startsWith(STATS_HELD_PREFIX));
+        return keys.length ? heldStorage.get(keys) : {};
     }
+    return heldStorage.get(null);
 }
 
-async function writeHeldStats(held) {
-    try {
-        if (Object.keys(held).length) await withTimeout(runtimeAPI.storage.local.set({ [STATS_HOLD_KEY]: held }), STATS_HOLD_IO_TIMEOUT_MS, 'holding list write');
-        else await withTimeout(runtimeAPI.storage.local.remove(STATS_HOLD_KEY), STATS_HOLD_IO_TIMEOUT_MS, 'holding list clear');
-        _heldStatsMayExist = Object.keys(held).length > 0;
-        return true;
-    } catch (e) {
-        debugLog('[Stats] holding list write failed:', e && e.message);
-        return false;
+// All parked copies as [{ key, record }], or null if storage couldn't be read.
+async function readHeldEntries() {
+    let all;
+    try { all = await readHeldRaw(); } catch (_) { return null; }
+    const out = [];
+    const legacy = all && all[STATS_HOLD_KEY];
+    if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
+        Object.keys(legacy).forEach((id) => { if (legacy[id] && legacy[id].messageId) out.push({ key: STATS_HOLD_KEY, legacyId: id, record: legacy[id] }); });
     }
+    Object.keys(all || {}).forEach((k) => {
+        if (!k.startsWith(STATS_HELD_PREFIX)) return;
+        const r = all[k];
+        if (r && typeof r === 'object' && r.messageId) out.push({ key: k, record: r });
+    });
+    out.sort((a, b) => (a.record.heldAt || 0) - (b.record.heldAt || 0));
+    _heldStatsMayExist = out.length > 0;
+    return out;
 }
+
+// Copies grouped per message: { [messageId]: { record (folded), keys, heldAt } }.
+function groupHeldEntries(entries) {
+    const by = {};
+    for (const e of entries) {
+        const id = e.record.messageId;
+        const g = by[id] || (by[id] = { record: null, keys: [], heldAt: e.record.heldAt || 0 });
+        g.record = g.record ? mergeHeldRecord(g.record, e.record) : mergeHeldRecord(null, e.record);
+        if (e.key !== STATS_HOLD_KEY) g.keys.push(e.key);
+    }
+    return by;
+}
+
+// All held records as { [messageId]: record }, or null if storage couldn't be read
+// (callers must not treat a failed read as "nothing held").
+async function readHeldStats() {
+    const entries = await readHeldEntries();
+    if (!entries) return null;
+    const by = groupHeldEntries(entries);
+    const out = {};
+    Object.keys(by).forEach((id) => { out[id] = by[id].record; });
+    return out;
+}
+
+// Only the fields the store keeps (no heldAt or other holding-list bookkeeping).
+function cleanStatsRecord(r) {
+    const out = { messageId: r.messageId, characterId: r.characterId || null };
+    STATS_RECORD_FIELDS.forEach((f) => { out[f] = r[f] === undefined ? null : r[f]; });
+    return out;
+}
+
+// One-time per page: move the legacy single-object list into per-record keys.
+function migrateLegacyHeldStats() {
+    return withHeldStatsLock(async () => {
+        let legacy;
+        try { legacy = (await heldStorage.get(STATS_HOLD_KEY))[STATS_HOLD_KEY]; } catch (_) { return; }
+        if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return;
+        const ids = Object.keys(legacy).filter(id => legacy[id] && legacy[id].messageId);
+        try {
+            // Fresh keys: nothing parked since (by any tab) can be overwritten. heldAt 0 keeps
+            // these older than anything parked after them when copies are folded.
+            const toSet = {};
+            ids.forEach((id) => { toSet[newHeldKey(id)] = { ...legacy[id], heldAt: legacy[id].heldAt || 0 }; });
+            if (ids.length) await heldStorage.set(toSet);
+            await heldStorage.remove(STATS_HOLD_KEY);
+            debugLog('[Stats] Moved', ids.length, 'held record(s) to per-record keys');
+        } catch (e) {
+            debugLog('[Stats] holding list migration failed (will retry next load):', e && e.message);
+        }
+    });
+}
+setTimeout(() => { migrateLegacyHeldStats(); }, 500);
 
 // Newer non-null fields win; never lose a value we already had.
 function mergeHeldRecord(older, newer) {
@@ -362,38 +433,41 @@ function mergeHeldRecord(older, newer) {
     return out;
 }
 
-// Adds/merges a record into the holding list. Returns the merged copy that was
-// stored, or null if storage.local couldn't be written.
-function holdStatsRecord(record) {
-    if (!record || !record.messageId) return Promise.resolve(null);
-    return withHeldStatsLock(async () => {
-        const held = await readHeldStats();
-        const merged = mergeHeldRecord(held[record.messageId], record);
-        held[record.messageId] = merged;
-        const ids = Object.keys(held);
-        for (let i = 0; i < ids.length - STATS_HOLD_MAX; i++) delete held[ids[i]];
-        return (await writeHeldStats(held)) ? merged : null;
-    });
+// Parks a copy under its own new key. Returns { key, record } for releaseHeldStats, or
+// null if storage.local couldn't be written. No read first: nothing is overwritten.
+async function holdStatsRecord(record) {
+    if (!record || !record.messageId) return null;
+    const key = newHeldKey(record.messageId);
+    const stored = { ...cleanStatsRecord(record), heldAt: Date.now() };
+    try {
+        await heldStorage.set({ [key]: stored });
+        _heldStatsMayExist = true;
+        return { key, record: stored };
+    } catch (e) {
+        debugLog('[Stats] holding list write failed:', e && e.message);
+        return null;
+    }
 }
 
-// Removes the given records — but only those still exactly as they were sent,
-// so an update that arrived while sending stays held for the next attempt.
-function releaseHeldStats(sentById) {
-    return withHeldStatsLock(async () => {
-        const held = await readHeldStats();
-        let removed = 0;
-        Object.keys(sentById).forEach((id) => {
-            if (held[id] && JSON.stringify(held[id]) === JSON.stringify(sentById[id])) { delete held[id]; removed++; }
-        });
-        if (removed) await writeHeldStats(held);
-        return Object.keys(held).length;
-    });
+// Removes exactly the parked copies that were delivered (by key). A copy parked by any
+// tab after the delivery was read has a different key and stays for the next attempt.
+// Returns how many were removed.
+async function releaseHeldStats(keys) {
+    const list = (keys || []).filter(Boolean);
+    if (!list.length) return 0;
+    try {
+        await heldStorage.remove(list);
+        return list.length;
+    } catch (e) {
+        debugLog('[Stats] holding list release failed:', e && e.message);
+        return 0;
+    }
 }
 
 // True only when the background positively confirmed the write.
 async function tryPutStatsRecord(record) {
     try {
-        const res = await sendStatsMessage('SAI_STATS_PUT', { record }, 1, STATS_PUT_TIMEOUT_MS);
+        const res = await sendStatsMessage('SAI_STATS_PUT', { record: cleanStatsRecord(record) }, 1, STATS_PUT_TIMEOUT_MS);
         return !!(res && res.success);
     } catch (_) {
         return false;
@@ -426,6 +500,15 @@ const ORION_BACKGROUND_DEAD_MSG =
     'Nothing is lost: your new statistics are being held safely and will be saved automatically ' +
     'once Orion is restarted.';
 
+const ORION_STATS_DB_DEAD_MSG =
+    'S.AI Toolkit: the extension\'s statistics database has stopped responding.\n\n' +
+    'This happens in Orion on iOS after the app has been in the background: the extension keeps ' +
+    'running, but Orion cuts its connection to the database. The extension restarts itself to fix ' +
+    'this, but couldn\'t do so right now (%REASON%).\n\n' +
+    'If statistics still don\'t appear in a few minutes, force-quit Orion (swipe it away in the app ' +
+    'switcher) and open it again.\n\n' +
+    'Nothing is lost: your new statistics are being held safely and will be saved automatically.';
+
 // Tell the user once per page load, and only on Orion for iOS, that stats can't
 // reach the background page. Deferred so the blocking alert() never runs inside
 // the stats write queue.
@@ -435,6 +518,16 @@ function warnOrionBackgroundDead() {
     _orionBackgroundAlertShown = true;
     debugLog('[Stats] Orion background page is down — alerting the user');
     setTimeout(() => { try { alert(ORION_BACKGROUND_DEAD_MSG); } catch (_) {} }, 0);
+}
+
+// Same, for a background page that answers but whose database doesn't — and only once the
+// self-reload (recoverStatsDb) couldn't run or didn't help. Shares the once-per-page flag.
+function warnOrionStatsDbDead(reason) {
+    if (_orionBackgroundAlertShown || !isOrionOnIOS()) return;
+    _orionBackgroundAlertShown = true;
+    debugLog('[Stats] Orion stats database is down (' + reason + ') — alerting the user');
+    const msg = ORION_STATS_DB_DEAD_MSG.replace('%REASON%', reason || 'unknown reason');
+    setTimeout(() => { try { alert(msg); } catch (_) {} }, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -496,9 +589,109 @@ let _lastBackgroundHealth = null;
 // the moments the background is most likely to have been killed.
 async function checkBackgroundHealth() {
     const alive = await reviveBackground();
-    if (alive) { if (_heldStatsMayExist) flushHeldStats(); }
-    else warnOrionBackgroundDead();
+    if (!alive) { warnOrionBackgroundDead(); return false; }
+    // Answering pings says nothing about the database (Orion can cut it off while the page runs).
+    const db = await recoverStatsDb();
+    if (db.state === 'ok' || db.state === 'recovered') { if (_heldStatsMayExist) flushHeldStats(); }
+    else if (db.state === 'dead') warnOrionStatsDbDead(db.blocked || db.error);
     return alive;
+}
+
+// ---- Stats database health (the background's IndexedDB, not just the page) ----
+const STATS_HEALTH_TIMEOUT_MS = 50000;          // background's check runs the full ~37 s retry sequence when dead
+const STATS_RELOAD_WAIT_MS = [2500, 2500, 4000, 6000, 8000];   // poll for the reloaded background
+const STATS_DB_DEAD_BACKOFF_MS = 30000;          // after a failed recovery, don't retry on every save
+let _statsDbRecovering = null;
+let _statsDbDeadUntil = 0;
+let _lastStatsDbHealth = null;
+let _lastBgBootId = null;          // background page instance seen by the last health check
+let _statsReadFailed = false;      // a stats read failed since the last redraw (loadCharacterStats)
+let _statsRedrawRetryTimer = null; // the single pending re-check while a redraw is owed
+function scheduleStatsRedrawRetry() {
+    if (_statsRedrawRetryTimer) return;
+    _statsRedrawRetryTimer = setTimeout(function fire() {
+        // A later 'dead' result may have pushed the backoff past this timer: wait it out
+        // instead of letting recoverStatsDb's backoff guard swallow the retry.
+        const wait = _statsDbDeadUntil - Date.now();
+        if (wait > 0) { _statsRedrawRetryTimer = setTimeout(fire, wait + 500); return; }
+        _statsRedrawRetryTimer = null;
+        recoverStatsDb();
+    }, STATS_HOLD_RETRY_MS);
+}
+
+// { success, bootId, db: 'ok'|'busy'|'dead', reloading?, blocked?, error? } or null (no answer).
+function checkStatsDb() {
+    return sendStatsMessage('SAI_STATS_HEALTH', null, 0, STATS_HEALTH_TIMEOUT_MS)
+        .then(res => (res && res.success ? res : null))
+        .catch(() => null);
+}
+
+// Ask the background whether its database answers; if not, it reloads itself (rate-limited), and
+// we wait for the new page and check again. Resolves { state, blocked?, error?, steps }:
+//   ok        — the database answers
+//   busy      — a stats op is running (a sync merge); nothing to do
+//   recovered — it was dead and a background reload fixed it
+//   dead      — dead, and the reload couldn't run (blocked) or didn't help
+//   unknown   — the background didn't answer the check at all
+function recoverStatsDb(force = false) {
+    if (_statsDbRecovering) return _statsDbRecovering;
+    if (!force && Date.now() < _statsDbDeadUntil) return Promise.resolve({ state: 'dead', blocked: 'recently failed', steps: [] });
+    _statsDbRecovering = (async () => {
+        const steps = [];
+        const first = await checkStatsDb();
+        if (!first) return { state: 'unknown', steps: ['health check: no answer'] };
+        steps.push('health: ' + first.db + (first.error ? ' (' + first.error + ')' : '') + (first.blocked ? ' — reload blocked: ' + first.blocked : ''));
+        // The background can also restart on its own (a stats op gave up while nobody was
+        // checking). A new boot id with a working database, or a working database after a failed
+        // read, means stats that failed to load are available again: treat it as a recovery.
+        const restartedMeanwhile = _lastBgBootId && first.bootId && first.bootId !== _lastBgBootId;
+        if (first.bootId) _lastBgBootId = first.bootId;
+        // Seen a restart but the new page isn't ready yet: keep the signal for the next check.
+        if (restartedMeanwhile && first.db !== 'ok') _statsReadFailed = true;
+        if (first.db === 'ok' && (restartedMeanwhile || _statsReadFailed)) {
+            steps.push(restartedMeanwhile ? 'background restarted since the last check' : 'database answers again after a failed read');
+            return { state: 'recovered', steps };
+        }
+        if (first.db === 'ok' || first.db === 'busy' || first.db === 'unknown') return { state: first.db === 'unknown' ? 'unknown' : first.db, steps };
+        if (!first.reloading) return { state: 'dead', blocked: first.blocked, error: first.error, steps };
+        let sawBusyReplacement = false;
+        for (const wait of STATS_RELOAD_WAIT_MS) {
+            await _sleep(wait);
+            const next = await checkStatsDb();
+            if (!next) { steps.push('after ' + wait + ' ms: no answer yet'); continue; }
+            const restarted = next.bootId !== first.bootId;
+            if (next.bootId) _lastBgBootId = next.bootId;
+            steps.push('after ' + wait + ' ms: ' + (restarted ? 'new page, ' : 'same page, ') + 'db ' + next.db);
+            if (!restarted) continue;   // reload not done yet (or Orion ignored it)
+            if (next.db === 'ok') return { state: 'recovered', steps };
+            if (next.db === 'busy') { sawBusyReplacement = true; continue; }   // new page still starting up
+            return { state: 'dead', blocked: next.blocked || 'still dead after a reload', error: next.error, steps };
+        }
+        if (sawBusyReplacement) {
+            // Restarted but still busy (e.g. importing): not dead. Keep the redraw pending and
+            // check again later, even if nothing is parked (the retry loop only runs for those).
+            _statsReadFailed = true;
+            return { state: 'busy', steps };
+        }
+        return { state: 'dead', blocked: 'the background page did not restart', steps };
+    })().then((outcome) => {
+        _statsDbDeadUntil = outcome.state === 'dead' ? Date.now() + STATS_DB_DEAD_BACKOFF_MS : 0;
+        _lastStatsDbHealth = { at: new Date().toISOString(), ...outcome };
+        debugLog('[Stats] Database health:', outcome.state, outcome.steps);
+        // A redraw is still owed (a read failed, or a restart was seen) and the database isn't
+        // confirmed yet: keep ONE retry timer armed until a check triggers the redraw.
+        // Also after 'dead': its blocker is often temporary (reload cooldown, a sync running), and
+        // the retry (1 min) fires after the 30 s dead backoff, so it can't be swallowed by it.
+        if (_statsReadFailed && outcome.state !== 'recovered') scheduleStatsRedrawRetry();
+        if (outcome.state === 'recovered') {
+            _statsReadFailed = false;
+            clearTimeout(_statsRedrawRetryTimer); _statsRedrawRetryTimer = null;
+            if (_heldStatsMayExist) flushHeldStats();
+            window.dispatchEvent(new Event('sai-stats-db-recovered'));   // redraw stats that failed to load
+        }
+        return outcome;
+    }).catch(() => ({ state: 'unknown', steps: [] })).finally(() => { _statsDbRecovering = null; });
+    return _statsDbRecovering;
 }
 
 // ---- Experimental extension bridge (bridge.html), Debug Mode + opt-in only ----
@@ -583,27 +776,71 @@ async function bridgeCall(cmd, extra, timeoutMs = 15000) {
 // Write-ahead save. Returns 'stored' (background confirmed), 'held' (kept in the
 // holding list for a later retry) or 'lost' (neither worked — only possible if
 // storage.local itself is failing).
-async function putStatsRecordDurably(record) {
-    const held = await holdStatsRecord(record);          // 1) durable first
-    const toSend = held || record;                        //    (send the merged copy)
+// preHeld: the copy holdStatsRecord already parked (callers park as soon as a record
+// arrives, before waiting in the write queue); omit to park here.
+async function putStatsRecordDurably(record, preHeld) {
+    const held = preHeld !== undefined ? preHeld : await holdStatsRecord(record);   // 1) durable first
+    // Older parked copies of this message (from a time the background was down) are folded
+    // in under this one and released with it — so a later catch-up flush can't replay an
+    // older value over the one we're about to confirm.
+    let toSend = cleanStatsRecord(record);
+    let releaseKeys = held ? [held.key] : [];
+    if (held && _heldStatsMayExist) {
+        const entries = await readHeldEntries();
+        const mine = (entries || []).filter(e => e.record.messageId === record.messageId && e.key !== STATS_HOLD_KEY
+            && (e.record.heldAt || 0) <= held.record.heldAt);
+        if (mine.length > 1) {
+            const g = groupHeldEntries(mine)[record.messageId];
+            toSend = cleanStatsRecord(g.record);
+            releaseKeys = g.keys;
+        }
+    }
     // 2) then the database. If a revive just failed, don't make every save wait out
     //    the full time limit again — the record is already safe in the holding list.
-    const knownDead = held && Date.now() < _bgDeadUntil;
+    const knownDead = held && (Date.now() < _bgDeadUntil || Date.now() < _statsDbDeadUntil);
     let saved = knownDead ? false : await tryPutStatsRecord(toSend);
-    if (!saved && !knownDead && await reviveBackground()) {             //    silent? probe + reconnect, retry once
+    let pageAlive = false;
+    let dbOutcome = null;
+    let staleSnapshot = false;   // set when toSend may be older than what another tab saved
+    if (!saved && !knownDead && (pageAlive = await reviveBackground())) {   //    silent? probe + reconnect, retry once
         saved = await tryPutStatsRecord(toSend);
+        if (!saved) {                                     //    page answers, database doesn't: let it reload itself
+            dbOutcome = await recoverStatsDb();
+            if (dbOutcome.state === 'recovered') {
+                // Recovery can take a while, and another tab may have saved a newer value for this
+                // message meanwhile (folding in and releasing our parked copy). So re-read the
+                // holding list instead of resending the record captured before the wait.
+                const now = held ? await readHeldEntries() : null;
+                const mineNow = (now || []).filter(e => e.record.messageId === record.messageId && e.key !== STATS_HOLD_KEY);
+                if (held && !now) {
+                    staleSnapshot = true;  // can't tell what's current: leave it parked for the next flush
+                } else if (held && !mineNow.some(e => e.key === held.key)) {
+                    saved = true;          // already delivered by someone else
+                    releaseKeys = [];
+                } else if (held && mineNow.length) {
+                    const g = groupHeldEntries(mineNow)[record.messageId];
+                    toSend = cleanStatsRecord(g.record);
+                    releaseKeys = g.keys;
+                    saved = await tryPutStatsRecord(toSend);
+                } else {
+                    saved = await tryPutStatsRecord(toSend);
+                }
+            }
+        }
     }
-    if (!saved && await bridgeEnabled()) {                //    experimental: write via the extension bridge page
+    if (!saved && !staleSnapshot && await bridgeEnabled()) {   //    experimental: write via the extension bridge page
         const viaBridge = await bridgeCall('put', { record: toSend });
         saved = viaBridge.ok;
         debugLog('[Stats] Bridge fallback for message', String(toSend.messageId).substring(0, 8), viaBridge.ok ? 'stored' : 'failed: ' + viaBridge.error);
     }
     if (saved) {
-        if (held) await releaseHeldStats({ [toSend.messageId]: toSend });
+        if (held) await releaseHeldStats(releaseKeys);
         if (_heldStatsMayExist) flushHeldStats();         //    catch up on anything still held
         return 'stored';
     }
-    warnOrionBackgroundDead();
+    if (dbOutcome && dbOutcome.state === 'dead') warnOrionStatsDbDead(dbOutcome.blocked || dbOutcome.error);
+    else if (!pageAlive && !knownDead) warnOrionBackgroundDead();
+    else if (knownDead && Date.now() < _bgDeadUntil) warnOrionBackgroundDead();
     if (!held) {
         console.warn('[Stats] Could not save stats for message', String(record.messageId).substring(0, 8),
             '— neither the background page nor extension storage responded');
@@ -613,46 +850,63 @@ async function putStatsRecordDurably(record) {
     return 'held';
 }
 
-// Replay parked records. Stops at the first failure (background still down).
-// Each record is removed only after the background confirmed it, and the list
-// is re-read before writing so records parked meanwhile aren't clobbered.
+// Replay parked records, oldest first. Stops at the first failure (background
+// still down). Each record is removed only after the background confirmed it,
+// and only if it wasn't updated meanwhile (releaseHeldStats).
 function flushHeldStats() {
     if (_heldStatsFlushing) return _heldStatsFlushing;
     _heldStatsFlushing = (async () => {
-        const held = await readHeldStats();
-        const ids = Object.keys(held);
-        if (!ids.length) { _heldStatsMayExist = false; return 0; }
-        const delivered = {};
+        const entries = await readHeldEntries();
+        if (!entries) return { delivered: 0, remaining: null };
+        const by = groupHeldEntries(entries);
+        let ids = Object.keys(by).sort((x, y) => by[x].heldAt - by[y].heldAt);
+        if (!ids.length) return { delivered: 0, remaining: 0 };
+        if (ids.length > STATS_HOLD_MAX) {
+            const drop = ids.slice(0, ids.length - STATS_HOLD_MAX);
+            ids = ids.slice(drop.length);
+            try { await heldStorage.remove(drop.flatMap(id => by[id].keys)); } catch (_) {}
+            console.warn('[Stats] Holding list over', STATS_HOLD_MAX, '— dropped the', drop.length, 'oldest held record(s)');
+        }
+        let n = 0;
+        const legacyDelivered = [];
         for (const id of ids) {
-            if (!(await tryPutStatsRecord(held[id]))) break;
-            delivered[id] = held[id];
+            if (!(await tryPutStatsRecord(by[id].record))) break;
+            await releaseHeldStats(by[id].keys);
+            if (entries.some(e => e.key === STATS_HOLD_KEY && e.legacyId === id)) legacyDelivered.push(id);
+            n++;
         }
-        const n = Object.keys(delivered).length;
-        if (n) {
-            const waiting = await releaseHeldStats(delivered);
-            debugLog('[Stats] Delivered', n, 'held stats record(s);', waiting, 'still waiting');
-        }
-        return n;
-    })().catch(() => 0).finally(() => { _heldStatsFlushing = null; });
+        if (legacyDelivered.length) migrateLegacyHeldStats();   // the legacy list is folded into per-key copies there
+        debugLog('[Stats] Delivered', n, 'held stats record(s);', ids.length - n, 'still waiting');
+        return { delivered: n, remaining: ids.length - n };
+    })().catch(() => ({ delivered: 0, remaining: null })).finally(() => { _heldStatsFlushing = null; });
     return _heldStatsFlushing;
 }
 
-function removeHeldStats(messageId) {
-    if (!_heldStatsMayExist) return Promise.resolve();
-    return withHeldStatsLock(async () => {
-        const held = await readHeldStats();
-        if (held[messageId]) { delete held[messageId]; await writeHeldStats(held); }
-    });
+async function removeHeldStats(messageId) {
+    if (!_heldStatsMayExist) return;
+    const entries = await readHeldEntries();
+    if (!entries) return;
+    const keys = entries.filter(e => e.record.messageId === messageId && e.key !== STATS_HOLD_KEY).map(e => e.key);
+    if (keys.length) { try { await heldStorage.remove(keys); } catch (_) {} }
 }
 
-function clearHeldStats() {
-    return withHeldStatsLock(() => writeHeldStats({}));
+async function clearHeldStats() {
+    const entries = await readHeldEntries();
+    if (!entries) throw new Error('could not read the holding list');
+    await heldStorage.remove([STATS_HOLD_KEY, ...new Set(entries.map(e => e.key))]);
+    _heldStatsMayExist = false;
 }
 
 // Keep retrying while anything is held: every minute, and as soon as the tab
 // comes back to the foreground (the moment Orion is most likely to have just
 // restored the background page).
-setInterval(() => { if (_heldStatsMayExist) flushHeldStats(); }, STATS_HOLD_RETRY_MS);
+setInterval(async () => {
+    if (!_heldStatsMayExist) return;
+    const r = await flushHeldStats();
+    // Nothing got through although records are waiting: the database may be the problem, not the
+    // page — let the background check it and reload itself (it rate-limits that).
+    if (r && r.delivered === 0 && r.remaining > 0 && Date.now() >= _bgDeadUntil) recoverStatsDb();
+}, STATS_HOLD_RETRY_MS);
 // Tab back in front (or restored from the back/forward cache): check the
 // background is still there, reconnect if not, then deliver anything held.
 document.addEventListener('visibilitychange', () => {
@@ -665,7 +919,7 @@ setTimeout(() => { checkBackgroundHealth(); }, 1500);
 async function getHeldStatsForCharacter(characterId) {
     if (!_heldStatsMayExist) return {};
     const held = await readHeldStats();
-    if (!Object.keys(held).length) { _heldStatsMayExist = false; return {}; }
+    if (!held) return {};
     const out = {};
     Object.values(held).forEach((r) => {
         if (!r || r.characterId !== characterId) return;
@@ -674,6 +928,326 @@ async function getHeldStatsForCharacter(characterId) {
         out[r.messageId] = rec;
     });
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Foreground-driven Drive sync (MV2 builds: Firefox, Orion on iOS).
+// The background used to run the whole sync as ONE long async job holding the full
+// Drive file and a full copy of the stats store in memory, with the download and
+// upload bounced through this tab and storage.local. On Orion the OS suspends or
+// kills the background page mid-job, so syncs hung or vanished, and the memory
+// spike made the kill more likely. Here THIS script (foreground, always running
+// while the tab is visible) runs the sync, and the background only answers short,
+// repeatable steps:
+//   SAI_DRIVE_SYNC_BEGIN   lock (lease) + token + folder + file id
+//   SAI_STATS_MERGE_BATCH  merge ~500 remote records into the store (idempotent)
+//   SAI_STATS_EXPORT_PAGE  read the store one page at a time
+//   SAI_DRIVE_MERGE_PREFS  settings/style sections (same rules as the MV3 path)
+//   SAI_DRIVE_SYNC_FINISH  record the result, release the lease, notify tabs
+// Each step is a separate message, so a background that was suspended between
+// steps is simply woken by the next one, and a step that gets no answer is retried
+// after reviveBackground(). Drive HTTP runs here with real deadlines (this page's
+// timers keep running; the background's freeze with it).
+// ---------------------------------------------------------------------------
+const USE_FOREGROUND_SYNC = (() => {
+    try { return runtimeAPI.runtime.getManifest().manifest_version === 2; } catch (_) { return false; }
+})();
+const FG_SYNC_BATCH = 500;
+const FG_SYNC_PAGE = 2000;
+const FG_STEP_TIMEOUT_MS = 30000;
+const FG_INTERACTIVE_TIMEOUT_MS = 10 * 60000;   // Google consent plus the token exchange
+const FG_LEASE_RENEW_MS = 2 * 60000;
+const FG_DOWNLOAD_TIMEOUT_MS = 4 * 60 * 1000;
+const FG_UPLOAD_TIMEOUT_MS = 6 * 60 * 1000;
+let _fgSyncRunning = null;
+
+// A short background step: time-boxed, retried after a revive if it gets no answer.
+// Only used for steps that are safe to repeat.
+async function bgStep(type, payload, { timeoutMs = FG_STEP_TIMEOUT_MS, attempts = 3 } = {}) {
+    let lastErr;
+    for (let i = 0; i < attempts; i++) {
+        try {
+            const res = await sendStatsMessage(type, payload, 1, timeoutMs);
+            if (res === undefined) throw new Error(type + ': no reply from the background page');
+            return res;
+        } catch (e) {
+            lastErr = e;
+            debugLog('[Sync]', type, 'attempt', i + 1, 'failed:', e && e.message);
+            if (i < attempts - 1) await reviveBackground(true);
+        }
+    }
+    const err = new Error(isOrionOnIOS()
+        ? 'Orion has shut down the extension\'s background page, so Drive can\'t be reached. Force-quit Orion (swipe it away in the app switcher), open it again, then retry.'
+        : 'The extension\'s background page isn\'t responding (' + (lastErr && lastErr.message) + '). Reload the page and try again.');
+    err.backgroundUnresponsive = true;
+    throw err;
+}
+
+// The deadline covers reading the body too (`consume`), not just the response headers: a
+// transfer that stalls mid-body would otherwise leave res.text() pending forever and the
+// single-flight guard would block every later sync in this tab. The race is a backstop for
+// engines that don't reject an in-progress body read on abort.
+async function fetchWithDeadline(url, init, ms, label, consume = (res) => res) {
+    const ctrl = new AbortController();
+    let timer;
+    const timeoutErr = () => new Error(label + ' timed out after ' + Math.round(ms / 1000) + ' s — check your connection and try again.');
+    const deadline = new Promise((_, reject) => { timer = setTimeout(() => { ctrl.abort(); reject(timeoutErr()); }, ms); });
+    const work = (async () => {
+        try {
+            const res = await fetch(url, { ...init, signal: ctrl.signal });
+            return await consume(res);
+        } catch (e) {
+            if (ctrl.signal.aborted) throw timeoutErr();
+            throw e;
+        }
+    })();
+    work.catch(() => {});   // the losing side of the race must not surface as unhandled
+    try {
+        return await Promise.race([work, deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// Throws for the HTTP statuses every Drive call treats the same way.
+function checkDriveStatus(res, what) {
+    if (res.status === 401) throw new Error('DRIVE_AUTH_EXPIRED');
+    if (!res.ok) throw new Error(`Drive ${what} failed: ${res.status}`);
+}
+
+async function driveDownloadJson(token, fileId, progress) {
+    progress('fetching…');
+    const text = await fetchWithDeadline(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+        { headers: { Authorization: `Bearer ${token}` } }, FG_DOWNLOAD_TIMEOUT_MS, 'Drive download',
+        (res) => { checkDriveStatus(res, 'read'); return res.text(); });
+    progress(`parsing ${(text.length / 1048576).toFixed(1)} MB…`);
+    return JSON.parse(text);
+}
+
+async function driveUploadJson(token, fileId, folderId, data, progress) {
+    const body = JSON.stringify(data);
+    progress(`uploading ${(body.length / 1048576).toFixed(1)} MB…`);
+    if (fileId) {
+        await fetchWithDeadline(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`,
+            { method: 'PATCH', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body },
+            FG_UPLOAD_TIMEOUT_MS, 'Drive upload', (res) => { checkDriveStatus(res, 'update'); return res.text(); });
+        return fileId;
+    }
+    const boundary = 'sai_toolkit_drive_boundary_' + Math.random().toString(36).slice(2);
+    const meta = { name: 'sai-toolkit-sync.json', mimeType: 'application/json' };
+    if (folderId) meta.parents = [folderId];
+    const multipart = [
+        `--${boundary}`, 'Content-Type: application/json; charset=UTF-8', '', JSON.stringify(meta),
+        `--${boundary}`, 'Content-Type: application/json', '', body, `--${boundary}--`
+    ].join('\r\n');
+    const created = await fetchWithDeadline('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+        { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart },
+        FG_UPLOAD_TIMEOUT_MS, 'Drive upload', (res) => { checkDriveStatus(res, 'create'); return res.json(); });
+    if (!created || !created.id) throw new Error('Drive create failed: no file id returned');
+    return created.id;
+}
+
+// Flatten the nested wire format (characterId -> conversationId -> messageId -> leaf).
+function flattenNestedStats(nested) {
+    const out = [];
+    if (!nested || typeof nested !== 'object') return out;
+    Object.keys(nested).forEach((characterId) => {
+        if (characterId === '_format') return;
+        const convs = nested[characterId];
+        if (!convs || typeof convs !== 'object') return;
+        Object.keys(convs).forEach((convId) => {
+            const msgs = convs[convId];
+            if (!msgs || typeof msgs !== 'object') return;
+            Object.keys(msgs).forEach((messageId) => {
+                const leaf = msgs[messageId];
+                if (!leaf || typeof leaf !== 'object') return;
+                out.push({ messageId, characterId, model: leaf.model ?? null, max_tokens: leaf.max_tokens ?? null,
+                    temperature: leaf.temperature ?? null, top_p: leaf.top_p ?? null, top_k: leaf.top_k ?? null, role: leaf.role ?? null });
+            });
+        });
+    });
+    return out;
+}
+
+// opts: { interactive, syncStats, syncSettings, syncStyle, auto, onProgress }
+// Resolves { success, fileId?, syncedSettings?, error?, alreadyRunning?, authRequired? } — never rejects.
+function runForegroundDriveSync(opts) {
+    if (_fgSyncRunning) return Promise.resolve({ success: false, alreadyRunning: true, error: 'Sync already in progress — please wait…' });
+    _fgSyncRunning = _runForegroundDriveSync(opts || {}).finally(() => { _fgSyncRunning = null; });
+    return _fgSyncRunning;
+}
+
+async function _runForegroundDriveSync({ interactive = false, syncStats = true, syncSettings = false, syncStyle = false, auto = false, onProgress = null }) {
+    const report = (step, stepNum, detail = '') => {
+        debugLog(`[Sync] Progress [${stepNum}/5]: ${step}${detail ? ' — ' + detail : ''}`);
+        if (onProgress) { try { onProgress({ type: 'SAI_SYNC_PROGRESS', step, stepNum, totalSteps: 5, detail }); } catch (_) {} }
+    };
+    const leaseId = 'fg-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+    report('Authenticating with Google…', 1);
+    if (syncStats) { try { await flushHeldStats(); } catch (_) {} }   // the export below reads the store
+
+    let begin;
+    try {
+        // An interactive sign-in can take minutes (and isn't safe to repeat): a long deadline, one try.
+        begin = interactive
+            ? await bgStep('SAI_DRIVE_SYNC_BEGIN', { leaseId, interactive: true, auto }, { timeoutMs: FG_INTERACTIVE_TIMEOUT_MS, attempts: 1 })
+            : await bgStep('SAI_DRIVE_SYNC_BEGIN', { leaseId, interactive: false, auto });
+    } catch (e) {
+        return { success: false, error: e.message, backgroundUnresponsive: !!e.backgroundUnresponsive };
+    }
+    if (!begin || !begin.success) return begin || { success: false, error: 'Sync failed — please try again.' };
+
+    let { token, folderId, fileId } = begin;
+    const withFreshToken = async (fn) => {
+        try { return await fn(token); }
+        catch (e) {
+            if (e.message !== 'DRIVE_AUTH_EXPIRED') throw e;
+            const t = await bgStep('SAI_DRIVE_SYNC_TOKEN', { leaseId, interactive }, { timeoutMs: interactive ? FG_INTERACTIVE_TIMEOUT_MS : FG_STEP_TIMEOUT_MS, attempts: interactive ? 1 : 3 });
+            if (!t.success) throw new Error(t.error || 'DRIVE_AUTH_EXPIRED');
+            token = t.token;
+            return fn(token);
+        }
+    };
+
+    // The lease lasts 15 minutes; keep extending it while we work, and stop if another tab
+    // took over (e.g. after this tab was frozen in the background long enough to lose it).
+    let lastRenew = Date.now();
+    const keepLease = async (force) => {
+        if (!force && Date.now() - lastRenew < FG_LEASE_RENEW_MS) return;
+        const r = await bgStep('SAI_DRIVE_SYNC_RENEW', { leaseId });
+        if (!r || !r.success) throw new Error('Another sync took over while this one was paused — nothing was uploaded.');
+        lastRenew = Date.now();
+    };
+
+    try {
+        let remote = null;
+        if (fileId) {
+            report('Downloading from Drive…', 3);
+            remote = await withFreshToken(t => driveDownloadJson(t, fileId, d => report('Downloading from Drive…', 3, d)));
+            if (!remote || typeof remote !== 'object' || Array.isArray(remote)) throw new Error('Drive sync file is not valid JSON data');
+        }
+        const isV2 = !!(remote && remote._format === 'v2');
+        const newFile = { _format: 'v2' };
+
+        report('Merging data…', 4);
+        if (syncStats) {
+            if (remote) {
+                const recs = flattenNestedStats(isV2 ? (remote.stats || {}) : remote);
+                let written = 0;
+                for (let i = 0; i < recs.length; i += FG_SYNC_BATCH) {
+                    await keepLease(i === 0);
+                    const res = await bgStep('SAI_STATS_MERGE_BATCH', { records: recs.slice(i, i + FG_SYNC_BATCH) });
+                    if (!res.success) throw new Error(res.error || 'stats merge failed');
+                    written += res.written || 0;
+                    report('Merging data…', 4, `${Math.min(i + FG_SYNC_BATCH, recs.length)} / ${recs.length}`);
+                }
+                debugLog('[Sync] merged', recs.length, 'remote records —', written, 'new or changed');
+            }
+            const stats = {};
+            let after = null, count = 0;
+            for (;;) {
+                await keepLease(false);
+                const page = await bgStep('SAI_STATS_EXPORT_PAGE', { after, limit: FG_SYNC_PAGE });
+                if (!page.success) throw new Error(page.error || 'stats export failed');
+                for (const r of page.records || []) {
+                    const c = r.characterId || '_default';
+                    if (!stats[c]) stats[c] = { _default: {} };
+                    stats[c]._default[r.messageId] = { model: r.model || null, max_tokens: r.max_tokens ?? null,
+                        temperature: r.temperature ?? null, top_p: r.top_p ?? null, top_k: r.top_k ?? null, role: r.role || null };
+                    count++;
+                }
+                if (page.done || !page.last) break;
+                after = page.last;
+            }
+            debugLog('[Sync] stats snapshot —', Object.keys(stats).length, 'bots |', count, 'messages');
+            newFile.stats = stats;
+        } else if (isV2 && remote.stats) {
+            newFile.stats = remote.stats;
+        } else if (remote && !isV2) {
+            newFile.stats = remote;   // v1 file was the raw stats object
+        }
+
+        await keepLease(true);
+        const prefs = await bgStep('SAI_DRIVE_MERGE_PREFS', {
+            remoteSettings: isV2 ? remote.settings || null : null,
+            remoteStyle: isV2 ? remote.style || null : null,
+            syncSettings, syncStyle
+        });
+        if (!prefs.success) throw new Error(prefs.error || 'settings merge failed');
+        Object.assign(newFile, prefs.sections || {});
+        remote = null;   // let the downloaded copy be collected before the upload
+
+        report('Uploading to Drive…', 5);
+        // A fresh 15 minutes outlasts the upload's own 6-minute deadline; renewed again before
+        // the retry that follows a re-sign-in (which can itself take minutes).
+        const newFileId = await withFreshToken(async t => { await keepLease(true); return driveUploadJson(t, fileId, folderId, newFile, d => report('Uploading to Drive…', 5, d)); });
+        const fin = await bgStep('SAI_DRIVE_SYNC_FINISH', { leaseId, success: true, fileId: newFileId, auto }, { attempts: 3 });
+        if (!fin || !fin.success) {
+            return { success: false, error: (fin && fin.error) || 'Uploaded to Drive, but the sync could not be recorded — please sync again.' };
+        }
+        report('Done', 5);
+        return { success: true, fileId: newFileId, syncedSettings: !!(syncSettings || syncStyle) };
+    } catch (e) {
+        debugLog('[Sync] foreground sync failed:', e && e.message);
+        let message = e && e.message === 'DRIVE_AUTH_EXPIRED' ? 'DRIVE_AUTH_EXPIRED' : (e && e.message) || 'Sync failed';
+        try {
+            const fin = await bgStep('SAI_DRIVE_SYNC_FINISH', { leaseId, success: false, error: message, auto }, { attempts: 2 });
+            if (fin && fin.message) message = fin.message;
+        } catch (_) { /* lease expires on its own */ }
+        return { success: false, error: message, backgroundUnresponsive: !!(e && e.backgroundUnresponsive) };
+    }
+}
+
+// Auto-sync catch-up. Alarms can't be relied on while the background is suspended
+// (Orion) and were also lost on every extension update, so whenever a SpicyChat tab
+// is in front we check whether an auto-sync is overdue and run it. The background
+// re-checks due-ness on MV3; on MV2 the lease prevents two tabs syncing at once and
+// the recorded attempt time (driveAutoSyncStatus) stops repeated tries.
+const AUTO_SYNC_CHECK_MIN_GAP_MS = 60000;
+let _lastAutoSyncCheck = 0;
+async function maybeRunAutoSyncCatchUp(trigger) {
+    if (document.visibilityState !== 'visible') return;
+    if (Date.now() - _lastAutoSyncCheck < AUTO_SYNC_CHECK_MIN_GAP_MS) return;
+    _lastAutoSyncCheck = Date.now();
+    let p;
+    try {
+        p = await withTimeout(runtimeAPI.storage.local.get(['driveAutoSync', 'driveAutoSyncInterval', 'driveFileId', 'driveLastSync', 'driveAutoSyncStatus']), 4000, 'storage');
+    } catch (_) { return; }
+    if (!p.driveAutoSync || !p.driveFileId) return;
+    const minutes = parseInt(p.driveAutoSyncInterval, 10) >= 1 ? parseInt(p.driveAutoSyncInterval, 10) : 10;
+    const st = p.driveAutoSyncStatus;
+    const last = Math.max(p.driveLastSync || 0, (st && !st.skipped && st.at) || 0);   // skips aren't attempts
+    if (Date.now() - last < minutes * 60000) return;
+    debugLog('[Sync] Auto-sync overdue — catching up (trigger:', trigger + ')');
+    if (USE_FOREGROUND_SYNC) {
+        const res = await runForegroundDriveSync({ interactive: false, syncStats: true, auto: true, onProgress: (m) => { if (syncProgressCallback) syncProgressCallback(m); } });
+        debugLog('[Sync] Auto-sync catch-up result:', res);
+    } else {
+        sendStatsMessage('SAI_DRIVE_AUTO_SYNC_DUE', null, 1, 0).catch(() => {});
+    }
+}
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') setTimeout(() => { maybeRunAutoSyncCatchUp('foreground'); }, 4000);
+});
+setTimeout(() => { maybeRunAutoSyncCatchUp('load'); }, 20000);
+setInterval(() => { maybeRunAutoSyncCatchUp('interval'); }, 5 * 60000);
+
+if (runtimeAPI && runtimeAPI.runtime && runtimeAPI.runtime.onMessage) {
+    runtimeAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
+        // The background hands a sync to this tab (MV2: popup Sync Now, the auto-sync alarm).
+        if (message && message.type === 'SAI_DRIVE_RUN_SYNC') {
+            runForegroundDriveSync({
+                interactive: !!message.interactive,
+                syncStats: message.syncStats !== false,
+                syncSettings: !!message.syncSettings,
+                syncStyle: !!message.syncStyle,
+                auto: !!message.auto,
+                onProgress: (m) => { if (syncProgressCallback) syncProgressCallback(m); }
+            }).then(sendResponse);
+            return true;
+        }
+        return undefined;
+    });
 }
 
 debugLog('[Core] Content script starting...');
@@ -712,9 +1286,26 @@ debugScript.remove(); // Clean up script element after injection
 // chrome.storage API is only accessible in content script context.
 // =============================================================================
 
+ // Any script running on spicychat.ai can post these messages (not only our console
+// helpers), so the bulk stats operations only run with Debug Mode on, and the ones that
+// change data also need the user to confirm in a dialog a page script can't click.
+async function consoleBridgeAllowed() {
+    try {
+        const s = await withTimeout(runtimeAPI.storage.local.get('debugMode'), 4000, 'storage');
+        return s.debugMode === true;
+    } catch (_) { return false; }
+}
+const CONSOLE_BRIDGE_DENIED = 'S.AI Toolkit: console stats tools need Debug Mode (Settings → tap the version number 4 times).';
+
 window.addEventListener('message', async (event) => {
     // Security check: Only process messages from same window (not iframes or external sources)
-    if (event.source !== window) return;
+    if (event.source !== window || !event.data) return;
+    const bridgeTypes = ['SAI_DEBUG_STATS_REQUEST', 'SAI_CLEAR_STATS_REQUEST', 'SAI_EXPORT_STATS_REQUEST', 'SAI_IMPORT_STATS_REQUEST'];
+    if (bridgeTypes.includes(event.data.type) && !(await consoleBridgeAllowed())) {
+        console.warn(CONSOLE_BRIDGE_DENIED);
+        window.postMessage({ type: event.data.type.replace('_REQUEST', '_RESPONSE'), stats: {}, denied: true, outcome: 'denied' }, window.location.origin);
+        return;
+    }
     
     // -------------------------------------------------------------------------
     // DEBUG STATS REQUEST - View stored message statistics
@@ -731,7 +1322,7 @@ window.addEventListener('message', async (event) => {
             if (res && res.success) stats = res.stats || {};
         } catch (_) { /* return empty on failure */ }
         // Send stats back to page context for console display
-        window.postMessage({ type: 'SAI_DEBUG_STATS_RESPONSE', stats }, '*');
+        window.postMessage({ type: 'SAI_DEBUG_STATS_RESPONSE', stats }, window.location.origin);
     }
 
     // -------------------------------------------------------------------------
@@ -739,9 +1330,16 @@ window.addEventListener('message', async (event) => {
     // -------------------------------------------------------------------------
     // Wipes all message generation stats from storage (useful for testing)
     if (event.data.type === 'SAI_CLEAR_STATS_REQUEST') {
-        try { await clearHeldStats(); await sendStatsMessage('SAI_STATS_CLEAR'); } catch (_) { /* ignore */ }
-        // Confirm deletion to page context
-        window.postMessage({ type: 'SAI_CLEAR_STATS_RESPONSE' }, '*');
+        let outcome = 'cancelled', error = null;
+        if (confirm('S.AI Toolkit: delete ALL saved generation statistics? This cannot be undone.')) {
+            try {
+                await clearHeldStats();
+                const res = await sendStatsMessage('SAI_STATS_CLEAR', null, 1, 30000);
+                outcome = res && res.success ? 'done' : 'failed';
+                if (outcome === 'failed') error = (res && res.error) || 'no answer from the background page';
+            } catch (e) { outcome = 'failed'; error = e && e.message; }
+        }
+        window.postMessage({ type: 'SAI_CLEAR_STATS_RESPONSE', outcome, error }, window.location.origin);
     }
 
     // -------------------------------------------------------------------------
@@ -758,7 +1356,7 @@ window.addEventListener('message', async (event) => {
             if (res && res.success) stats = res.stats || {};
         } catch (_) { /* return empty on failure */ }
         // Return stats to page context which will trigger download
-        window.postMessage({ type: 'SAI_EXPORT_STATS_RESPONSE', stats }, '*');
+        window.postMessage({ type: 'SAI_EXPORT_STATS_RESPONSE', stats }, window.location.origin);
     }
 
     // -------------------------------------------------------------------------
@@ -768,11 +1366,18 @@ window.addEventListener('message', async (event) => {
     if (event.data.type === 'SAI_IMPORT_STATS_REQUEST') {
         // Background performs the authoritative merge into IndexedDB (collapsing
         // the conversation level, never overwriting richer entries).
-        try {
-            await sendStatsMessage('SAI_STATS_IMPORT_MERGE', { stats: event.data.jsonData });
-        } catch (_) { /* ignore */ }
-        // Confirm import completion to page context
-        window.postMessage({ type: 'SAI_IMPORT_STATS_RESPONSE' }, '*');
+        const data = event.data.jsonData;
+        let outcome = 'cancelled', error = null;
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            outcome = 'failed'; error = 'expected a stats object';
+        } else if (confirm('S.AI Toolkit: merge the imported generation statistics into your saved stats?')) {
+            try {
+                const res = await sendStatsMessage('SAI_STATS_IMPORT_MERGE', { stats: data }, 1, 5 * 60000);
+                outcome = res && res.success ? 'done' : 'failed';
+                if (outcome === 'failed') error = (res && res.error) || 'no answer from the background page';
+            } catch (e) { outcome = 'failed'; error = e && e.message; }
+        }
+        window.postMessage({ type: 'SAI_IMPORT_STATS_RESPONSE', outcome, error }, window.location.origin);
     }
     
     // -------------------------------------------------------------------------
@@ -823,6 +1428,9 @@ window.addEventListener('message', async (event) => {
             const snapshot = event.data.snapshot || {};
             const reason = event.data.reason || 'unknown';
             if (!snapshot.message || typeof snapshot.message !== 'string') return;
+            // The page-world flag is only a mirror; the extension-side setting is
+            // authoritative. Never persist message text unless the user opted in.
+            if ((await storage.get('messageRecoveryEnabled', false)) !== true) return;
 
             const entry = {
                 id: 'fm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8),
@@ -962,7 +1570,7 @@ window.__SAI_DEBUG_MODE__ = DEBUG_MODE;
 let saiStatsEventHandler = null;
 const saiEarlyStatsEvents = [];
 window.addEventListener('message', event => {
-    if (event.source !== window || !['SAI_MESSAGES_LOADED','SAI_NEW_MESSAGE','SAI_USER_MESSAGE_SENT'].includes(event.data?.type)) return;
+    if (event.source !== window || !['SAI_MESSAGES_LOADED','SAI_NEW_MESSAGE','SAI_USER_MESSAGE_SENT','SAI_IMAGE_MESSAGE'].includes(event.data?.type)) return;
     if (saiStatsEventHandler) { void saiStatsEventHandler(event).catch(error => console.warn('[Stats] Event failed:', error.message)); return; }
     if (saiEarlyStatsEvents.length >= 100) saiEarlyStatsEvents.shift();
     saiEarlyStatsEvents.push(event);
@@ -1258,30 +1866,16 @@ debugLog('[Stats] Injection script added to page context (EARLY)');
         backgroundImage: ''
     };
 
-    function normalizeStyleOverrides(raw) {
-        if (typeof raw === 'string') {
-            try { raw = JSON.parse(raw); } catch (e) { raw = null; }
-        }
-        const base = raw && typeof raw === 'object' ? raw : {};
-        const pair = (v) => ({
-            light: v && typeof v.light === 'string' ? v.light : '',
-            dark:  v && typeof v.dark  === 'string' ? v.dark  : ''
-        });
-        const out = {
-            enabled: false,
-            botMessageBg:  pair(base.botMessageBg),
-            userMessageBg: pair(base.userMessageBg),
-            buttonHover:   pair(base.buttonHover),
-            backgroundImage: typeof base.backgroundImage === 'string' ? base.backgroundImage : ''
-        };
-        // Records saved before the checkbox existed applied whatever was set.
-        out.enabled = typeof base.enabled === 'boolean' ? base.enabled : styleOverridesHaveColors(out);
-        return out;
-    }
+    // Style values end up inside CSS (live page) and inside the <style> element of an
+    // exported chat HTML file, and they can come from an imported/restored backup. Only
+    // accept what a CSS color or our own background image can look like, so an imported
+    // value can't break out of the declaration or the <style> element.
+    // The cleaners live in settings-schema.js, so Drive sync in the background cleans the same way.
+    function safeCssColor(v) { return SAISettings.safeCssColor(v); }
+    function safeImageUrl(v) { return SAISettings.safeImageUrl(v); }
 
-    function styleOverridesHaveColors(o) {
-        return ['botMessageBg', 'userMessageBg', 'buttonHover'].some(k => o[k].light || o[k].dark);
-    }
+    function normalizeStyleOverrides(raw) { return SAISettings.normalizeStyleOverrides(raw); }
+    function styleOverridesHaveColors(o) { return SAISettings.styleOverridesHaveColors(o); }
 
     // What the fields are filled with when "Custom Message Colors" is switched on
     // and a field is still empty: the retired Custom Style's own values (the
@@ -1421,6 +2015,87 @@ debugLog('[Stats] Injection script added to page context (EARLY)');
     }
 
     // =============================================================================
+    // PORTABLE SETTINGS — the one list Export All, Create Backup, Import and Restore share
+    // =============================================================================
+    // Backups used to copy ALL of storage.local minus a hand-kept denylist, which
+    // let Message Recovery's captured message text (failedMessages) and internal
+    // state into Drive; and the two importers each had their own key map, which
+    // wrote two settings under the wrong key (swapCheckboxPosition /
+    // squareMessageEdges instead of the keys the UI reads) and accepted malformed
+    // profiles. Everything now goes through this table.
+    // The list, types, ranges and older key names (swapCheckboxPosition / squareMessageEdges)
+    // now live in settings-schema.js (portable: true), shared with Drive sync and the popup.
+    const isPlainObject = SAISettings.isPlainObject;
+
+    // Validate a whole (already normalizeImportPayload-ed) import/restore payload BEFORE
+    // anything is written. Returns { updates, stats } — updates is ready for
+    // storage.setMultiple; stats is the nested stats object or undefined. Throws with
+    // the offending field's name on any invalid value, so a bad file changes nothing.
+    function buildImportUpdates(imported) {
+        if (!isPlainObject(imported)) throw new Error('This file is not an S.AI Toolkit backup.');
+        const updates = {};
+        const bad = (key, why) => { throw new Error(`Invalid value for "${key}" in the backup (${why}) — nothing was imported.`); };
+        for (const key of SAISettings.PORTABLE_KEYS) {
+            if (key === STYLE_OVERRIDES_KEY) continue;   // below: it has a legacy fallback
+            const v = SAISettings.readWithAliases(imported, key);
+            if (v === undefined) continue;
+            const r = SAISettings.check(key, v);   // numbers out of range become the default
+            if (!r.ok) bad(key, r.error);
+            updates[key] = r.value;
+        }
+        // Retired Custom Style data (enableCustomStyle/customStyleValues) is deliberately NOT
+        // restored. For a pre-1.3.1 backup, only the settings that survived (bubble BGs, button
+        // hover, background image) are derived from it, the same way the load-time migration does.
+        if (imported.styleOverrides !== undefined) {
+            const r = SAISettings.check(STYLE_OVERRIDES_KEY, imported.styleOverrides);
+            if (!r.ok) bad(STYLE_OVERRIDES_KEY, r.error);
+            updates[STYLE_OVERRIDES_KEY] = r.value;
+        } else if (imported.customStyleValues !== undefined) {
+            updates[STYLE_OVERRIDES_KEY] = JSON.stringify(deriveStyleOverridesFromLegacy(imported.enableCustomStyle === true, imported.customStyleValues));
+        }
+        let stats;
+        if (imported.messageGenerationStats !== undefined) {
+            stats = imported.messageGenerationStats;
+            if (typeof stats === 'string') {
+                try { stats = JSON.parse(stats); } catch (_) { bad('messageGenerationStats', 'not valid JSON'); }
+            }
+            if (!isPlainObject(stats)) bad('messageGenerationStats', 'expected an object');
+        }
+        return { updates, stats };
+    }
+
+    // The settings a backup / Export All carries: exactly what buildImportUpdates can
+    // apply, under canonical key names. defaults: fill absent keys (Export All writes a
+    // complete snapshot); otherwise only stored keys are included.
+    // Read settings with their schema defaults, each cleaned (a bad stored value reads as its
+    // default instead of reaching the UI or CSS). Uses the wrapper: a failed read gives defaults.
+    async function readSettings(keyList) {
+        const got = await storage.getMultiple(SAISettings.defaults(keyList));
+        const out = {};
+        for (const k of keyList) out[k] = SAISettings.effective(k, got ? got[k] : undefined);
+        return out;
+    }
+
+    async function collectPortableSettings(defaults) {
+        const keys = SAISettings.PORTABLE_KEYS;
+        // Direct storage call (not the wrapper): a failed read must fail the backup/export,
+        // not silently produce an empty settings section.
+        const got = await runtimeAPI.storage.local.get(defaults ? { ...defaults } : [...keys]);
+        const out = {};
+        for (const key of keys) {
+            if (key === STYLE_OVERRIDES_KEY || key === 'generationProfiles') continue;
+            // A stored value that no longer checks out is exported as its default, so the
+            // file always imports cleanly.
+            if (got[key] !== undefined && got[key] !== null) out[key] = SAISettings.effective(key, got[key]);
+        }
+        out.styleOverrides = normalizeStyleOverrides(got[STYLE_OVERRIDES_KEY]);
+        let profiles = got.generationProfiles;
+        if (typeof profiles === 'string') { try { profiles = JSON.parse(profiles); } catch (_) { profiles = {}; } }
+        out.generationProfiles = isPlainObject(profiles) ? profiles : {};
+        return out;
+    }
+
+    // =============================================================================
     // STORAGE MIGRATION: Custom Style retirement + removed-feature cleanup
     // =============================================================================
     // 1) First run after the update: derive styleOverrides from the legacy Custom
@@ -1442,18 +2117,26 @@ debugLog('[Stats] Injection script added to page context (EARLY)');
         const existingIsEmpty = existing === null ||
             (!styleOverridesHaveColors(existingNorm) && !existingNorm.backgroundImage);
         if (state[STYLE_MIGRATION_KEY] !== STYLE_MIGRATION_VERSION) {
-            await storage.set(STYLE_MIGRATION_KEY, STYLE_MIGRATION_VERSION);
-        }
-        if (existingIsEmpty && state[STYLE_MIGRATION_KEY] !== STYLE_MIGRATION_VERSION) {
-            const legacy = await storage.getMultiple({ enableCustomStyle: false, customStyleValues: null });
-            const derived = deriveStyleOverridesFromLegacy(legacy.enableCustomStyle === true, legacy.customStyleValues);
-            // Only persist when something was actually carried over. Writing an
-            // EMPTY object here would make a fresh install "have" local style
-            // settings, and Drive sync (local wins over remote) would then wipe
-            // the Style settings synced from the user's other devices.
-            if (JSON.stringify(derived) !== JSON.stringify(EMPTY_STYLE_OVERRIDES)) {
-                await storage.set(STYLE_OVERRIDES_KEY, JSON.stringify(derived));
-                debugLog('[Migration] Style overrides derived from legacy Custom Style:', derived);
+            // The version marker and any derived overrides are written together, so an
+            // interrupted or failed write leaves the migration to run again next start.
+            const updates = { [STYLE_MIGRATION_KEY]: STYLE_MIGRATION_VERSION };
+            if (existingIsEmpty) {
+                const legacy = await storage.getMultiple({ enableCustomStyle: false, customStyleValues: null });
+                const derived = deriveStyleOverridesFromLegacy(legacy.enableCustomStyle === true, legacy.customStyleValues);
+                // Only persist when something was actually carried over. Writing an
+                // EMPTY object here would make a fresh install "have" local style
+                // settings, and Drive sync (local wins over remote) would then wipe
+                // the Style settings synced from the user's other devices.
+                if (JSON.stringify(derived) !== JSON.stringify(EMPTY_STYLE_OVERRIDES)) {
+                    updates[STYLE_OVERRIDES_KEY] = JSON.stringify(derived);
+                    debugLog('[Migration] Style overrides derived from legacy Custom Style:', derived);
+                }
+            }
+            try {
+                await storage.setMultipleChecked(updates);
+            } catch (error) {
+                console.warn('[Migration] Style migration not saved; will retry next start:', error?.message);
+                return;
             }
         }
         await storage.remove([
@@ -2493,7 +3176,6 @@ button[data-testid="ContextCapIndicator-Button"] {
     const LAST_PROFILE_KEY = 'lastSelectedProfile';
     // NOTE: message stats no longer live in storage.local — they are owned by the
     // background IndexedDB store and accessed via SAI_STATS_* messages (sendStatsMessage).
-    let loadedMessageIds = []; // Store message IDs from GET /messages response
     let messageIdToIndexMap = {}; // Map bot message IDs to their order in the conversation
     // Ids the direct insert assigned to wrappers by fallback: wrapper -> {id, fingerprint}.
     const syntheticWrapperIds = new WeakMap();
@@ -2585,7 +3267,8 @@ button[data-testid="ContextCapIndicator-Button"] {
         // placement (e.g. the user's timestamp): run one now that it's clear.
         if (wasAppend && pendingAppends.size === 0) setTimeout(() => { void processMessagesForStats(false); }, 50);
     }
-    function clearPendingMessages() { pendingNewMessages.clear(); pendingAppends.clear(); directInsertStarted.clear(); pendingNewMessageCount = 0; }
+    const pendingImageMessages = new Map();   // generated images waiting for their predecessor (indexImageMessage)
+    function clearPendingMessages() { pendingNewMessages.clear(); pendingAppends.clear(); directInsertStarted.clear(); pendingImageMessages.clear(); pendingNewMessageCount = 0; }
 
     // Helper function to detect if we're in Story Mode
     // Supports localized URLs: /story/ or /{language}/story/
@@ -2762,9 +3445,18 @@ button[data-testid="ContextCapIndicator-Button"] {
             debugLog('[AutoRegen] Triggering auto-regeneration - reason:', reason, '- attempt:', currentAttempts + 1, '/', maxAttempts);
             
             window.__autoRegenInProgress = true;
+            // The chat this reply belongs to. If the user switches chats during the delay, the
+            // "last regenerate button" would belong to a different conversation — don't click it.
+            const scheduledIn = location.pathname;
             
             // Delay slightly to let the DOM update with the new message before clicking regen
             setTimeout(() => {
+                if (location.pathname !== scheduledIn) {
+                    debugLog('[AutoRegen] Chat changed before regenerating — cancelled');
+                    delete autoRegenAttempts[trackingKey];
+                    window.__autoRegenInProgress = false;
+                    return;
+                }
                 const clicked = clickRegenerateButton();
                 if (!clicked) {
                     debugLog('[AutoRegen] Failed to click regenerate button');
@@ -2978,9 +3670,14 @@ button[data-testid="ContextCapIndicator-Button"] {
                 if (res && res.success && res.stats) {
                     map = res.stats;
                     if (_heldStatsMayExist) flushHeldStats();   // background is alive: catch up
+                } else {
+                    _statsReadFailed = true;   // an error reply counts too: redraw once the database answers
+                    scheduleStatsRedrawRetry();
                 }
             } catch (e) {
                 debugLog('[Stats] loadCharacterStats failed:', e && e.message);
+                _statsReadFailed = true;   // redraw once the database answers again (recoverStatsDb)
+                scheduleStatsRedrawRetry();
             }
             // Overlay records still parked in the holding list, so messages keep
             // their stats on screen while the background page is down.
@@ -3008,6 +3705,12 @@ button[data-testid="ContextCapIndicator-Button"] {
         cachedCharStatsTime = 0;
     }
 
+    // The background reloaded itself to get its database back: reads that failed while it was
+    // down were cached as empty, so drop that and redraw once the held saves have had a moment.
+    window.addEventListener('sai-stats-db-recovered', () => {
+        setTimeout(() => { invalidateStatsCache(); void processMessagesForStats(true); }, 1500);
+    });
+
     // Remove a single stored entry (used to evict corrupted records).
     // explicitConversationId is retained for call-site compatibility but ignored —
     // the store is keyed by globally-unique messageId.
@@ -3015,7 +3718,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         await (statsWriteQueue = statsWriteQueue.catch(() => {}).then(async () => {
             try {
                 await removeHeldStats(messageId);
-                await sendStatsMessage('SAI_STATS_DELETE', { messageId });
+                await sendStatsMessage('SAI_STATS_DELETE', { messageId }, 1, STATS_PUT_TIMEOUT_MS);
                 invalidateStatsCache();
                 debugLog('[Stats] deleteStatsEntry: removed entry for', messageId.substring(0, 8));
             } catch (e) {
@@ -3185,11 +3888,15 @@ button[data-testid="ContextCapIndicator-Button"] {
             role: stats.role || null
         };
 
-        // Serialise through the write queue so concurrent handlers keep send ordering.
+        // Park it in the holding list NOW, before waiting behind earlier records in the
+        // write queue: if the background is frozen, the queue can sit for seconds and iOS
+        // may kill the tab meanwhile — a record still only in memory would be lost.
+        const heldCopy = await holdStatsRecord(record);
+        // Serialise delivery through the write queue so concurrent handlers keep send ordering.
         await (statsWriteQueue = statsWriteQueue.catch(() => {}).then(async () => {
-            // Delivered to the background store, or parked in the holding list if the
+            // Delivered to the background store, or left in the holding list if the
             // background page isn't answering (see putStatsRecordDurably).
-            const outcome = await putStatsRecordDurably(record);
+            const outcome = await putStatsRecordDurably(record, heldCopy);
             invalidateStatsCache();
             debugLog('[Stats]', outcome === 'stored' ? 'Stored' : outcome === 'held' ? 'Held (background unavailable)' : 'LOST',
                 'stats for character:', characterId, 'message:', messageId, record);
@@ -3492,6 +4199,53 @@ button[data-testid="ContextCapIndicator-Button"] {
     // These handlers receive postMessage events from the injected page-context script
     // =============================================================================
     
+    // ---- Generated images (POST /chat/conversation-image) ----
+    // An image is a chat message of its own (role bot) that never goes through POST /chat, so
+    // record its id where a reload's GET /messages would put it, or the index map stops matching
+    // the page. If its predecessor isn't indexed yet (that reply's save is still running), park
+    // it until the predecessor is appended (onMessageIndexed). Regenerating re-uses the id.
+    function followsMapTail(prevId) {
+        const ids = Object.keys(messageIdToIndexMap).map(Number);
+        if (!ids.length) return !prevId;
+        const lastId = messageIdToIndexMap[Math.max(...ids)];
+        if (!prevId || lastId === prevId) return true;
+        // The predecessor may be another version (regeneration) of the reply at the tail.
+        const group = alternativeMessageGroups[versionGroupForId(prevId)];
+        return Array.isArray(group) && group.some(entry => entry.id === lastId);
+    }
+    function indexImageMessage(entry) {
+        const { messageId, prevId, conversationId, createdAt } = entry;
+        botMessageIds.add(messageId);
+        if (saiHistoryWindow && conversationId && sameConversationId(saiHistoryWindow.id, conversationId) && !saiHistoryWindow.rows.has(messageId)) {
+            // Server time, so an older-page rebuild sorts it where SpicyChat has it.
+            saiHistoryWindow.rows.set(messageId, { id: messageId, createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+                inference_model: null, inference_settings: null, is_alternative: false, prev_id: prevId, bot: true });
+            if (Number.isFinite(saiHistoryWindow.total)) saiHistoryWindow.total++;
+        }
+        if (Number.isFinite(createdAt) && !messageTimestamps[messageId]) messageTimestamps[messageId] = createdAt;
+        if (Object.values(messageIdToIndexMap).includes(messageId)) {
+            debugLog('[Stats] Image message already indexed (regenerated image):', messageId.substring(0, 8));
+            return;
+        }
+        if (!followsMapTail(prevId)) {
+            debugLog('[Stats] Image message waits for its predecessor to be indexed:', messageId.substring(0, 8), 'prev', String(prevId).substring(0, 8));
+            pendingImageMessages.set(prevId, entry);
+            return;
+        }
+        const currentMaxIndex = Math.max(-1, ...Object.keys(messageIdToIndexMap).map(k => parseInt(k)));
+        messageIdToIndexMap[currentMaxIndex + 1] = messageId;
+        debugLog('[Stats] Added image message to index map at index:', currentMaxIndex + 1, 'messageId:', messageId.substring(0, 8));
+        setTimeout(() => processMessagesForStats(true), 300);
+    }
+    // Called after a message id is appended to the index map.
+    function onMessageIndexed(id) {
+        const waiting = id && pendingImageMessages.get(id);
+        if (!waiting) return;
+        pendingImageMessages.delete(id);
+        if (waiting.conversationId && currentConversationId && !sameConversationId(waiting.conversationId, currentConversationId)) return;
+        indexImageMessage(waiting);
+    }
+
     async function handleSaiStatsEvent(event) {
         if (event.source !== window) return;
 
@@ -3548,6 +4302,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             
             // Store label (even if null) and always update title
             window.__saiChatLabel = label;
+            window.__saiChatLabelPath = location.pathname;   // the label belongs to this chat only
             debugLog('[ChatTitle CONTENT] Stored in window.__saiChatLabel:', window.__saiChatLabel);
             debugLog('[ChatTitle CONTENT] Calling updatePageTitle()...');
             
@@ -3855,6 +4610,23 @@ button[data-testid="ContextCapIndicator-Button"] {
             setTimeout(() => processMessagesForStats(false), 1200);
         }
         
+        // A generated image is a chat message of its own (role bot) that never goes through
+        // POST /chat (see xhr-intercept.js emitImageMessage). Record its id where a reload's
+        // GET /messages would put it, so the index map keeps matching the page.
+        if (event.data.type === 'SAI_IMAGE_MESSAGE') {
+            const { messageId, prevId, conversationId, characterId, requestPagePath, createdAt } = event.data;
+            if (typeof messageId !== 'string' || !messageId) return;
+            const routeCharacter = getCurrentCharacterId();
+            const explicitRouteId = window.location.pathname.match(/\/(?:[a-z]{2}\/)?(?:chat|story)\/[^/]+\/([^/]+)/i)?.[1];
+            if (requestPagePath && requestPagePath !== window.location.pathname) return;   // asked from another chat
+            if (characterId && routeCharacter && routeCharacter.toLowerCase() !== String(characterId).toLowerCase()) return;
+            if (conversationId && explicitRouteId && !sameConversationId(conversationId, explicitRouteId)) return;
+            if (conversationId && currentConversationId && !sameConversationId(conversationId, currentConversationId)) return;
+            indexImageMessage({ messageId, prevId: prevId || null, conversationId: conversationId || null,
+                createdAt: Number.isFinite(createdAt) ? createdAt : null });
+            return;
+        }
+
         if (event.data.type === 'SAI_NEW_MESSAGE') {
             debugLog('[Stats] Received SAI_NEW_MESSAGE from page context');
             statsFailedForWrappers = new WeakSet();
@@ -4060,6 +4832,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                         const userIndex = currentMaxIndex + 1;
                         messageIdToIndexMap[userIndex] = prevId;
                         debugLog('[Stats SAVE] Added user message to index map at index:', userIndex, 'messageId:', prevId.substring(0, 8));
+                        onMessageIndexed(prevId);
                     }
 
                     // Trigger stats insertion for the user message timestamp display
@@ -4188,6 +4961,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                             const newIndex = currentMaxIndex + 1;
                             messageIdToIndexMap[newIndex] = messageId;
                             debugLog('[Stats SAVE] Added message to index map at index:', newIndex, 'messageId:', messageId);
+                            onMessageIndexed(messageId);
                         }
                         // A scan that ran during the storage awaits above saw this
                         // turn's wrappers before their ids were in the map and may
@@ -4228,6 +5002,18 @@ button[data-testid="ContextCapIndicator-Button"] {
                         }
                         messageDisplayNumberMap[messageId] = displayNumber;
                         debugLog('[Stats SAVE] Story display number for', messageId, '=', displayNumber);
+                    } else if (altMessageId && isStoryMode() && messageDisplayNumberMap[messageId] === undefined) {
+                        // An explicit alternative replaces a position, so it never takes the
+                        // append path above — but it still shows the number of the message it
+                        // replaces, or it loses its "#N" until the next history rebuild.
+                        const group = prevId && alternativeMessageGroups[prevId];
+                        const replaced = Number.isFinite(messageDisplayNumberMap[altMessageId])
+                            ? messageDisplayNumberMap[altMessageId]
+                            : (Array.isArray(group) ? group.map(entry => messageDisplayNumberMap[entry.id]).find(Number.isFinite) : undefined);
+                        if (Number.isFinite(replaced)) {
+                            messageDisplayNumberMap[messageId] = replaced;
+                            debugLog('[Stats SAVE] Story display number for alternative', messageId, '=', replaced);
+                        }
                     }
                     
                     // Check if auto-regeneration should be triggered
@@ -4245,6 +5031,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                     const newIndex = currentMaxIndex + 1;
                     messageIdToIndexMap[newIndex] = messageId;
                     debugLog('[Stats SAVE] Added user message to index map at index:', newIndex, 'messageId:', messageId);
+                    onMessageIndexed(messageId);
                     
                     // Trigger stats insertion after delays to let DOM update
                     setTimeout(() => processMessagesForStats(true), 300);
@@ -4270,6 +5057,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                     if ((!isRegenerationDetected || isStoryMode()) && !altMessageId && !Object.values(messageIdToIndexMap).includes(messageId)) {
                         const currentMaxIndex = Math.max(-1, ...Object.keys(messageIdToIndexMap).map(k => parseInt(k)));
                         messageIdToIndexMap[currentMaxIndex + 1] = messageId;
+                        onMessageIndexed(messageId);
                     }
                     
                     // No direct insert here; positional scans take over once the
@@ -4306,6 +5094,11 @@ button[data-testid="ContextCapIndicator-Button"] {
     let cacheInitialized = false;
     let titleUpdateRetries = 0;
     const MAX_TITLE_RETRIES = 20; // Max 2 seconds of retries
+    // What this page last did to the title, for the chat at `path`: the character name parsed
+    // from SpicyChat's own title and the title we wrote. Lets us recognise our own title
+    // without guessing from its text (a character can be called "Chat with …" or "SpicyChat …").
+    let _saiTitleState = { path: null, name: null, written: null };
+    const titleIsOurs = () => _saiTitleState.path === location.pathname && document.title === _saiTitleState.written;
     
     // Update page title with character name and label (synchronous for speed)
     async function updatePageTitle() {
@@ -4325,7 +5118,9 @@ button[data-testid="ContextCapIndicator-Button"] {
             return;
         }
         
-        const label = window.__saiChatLabel;
+        // A label read on another chat must not be put on this one (client-side navigation
+        // changes the title before this chat's messages, and its label, have loaded).
+        const label = window.__saiChatLabelPath === location.pathname ? window.__saiChatLabel : null;
         const currentTitle = document.title;
         const titleIsEmpty = !currentTitle || currentTitle.trim() === '';
         
@@ -4362,12 +5157,17 @@ button[data-testid="ContextCapIndicator-Button"] {
         // treats the whole native title as the character name.
         // Also handle already-shortened format: just "{name}" or "{name} (label)"
         let characterName = null;
+        if (titleIsOurs()) {
+            characterName = _saiTitleState.name;   // our own title: reuse the name, don't re-parse it
+        }
         const legacyFullTitleMatch = document.title.match(/^Chat with (.+) - AI Sex Chatbot \| Spicychat$/i);
         const currentFullTitleMatch = document.title.match(/^Chat with (.+) on Spicychat$/i);
         const shortTitleMatch = document.title.match(/^([^(]+?)(?:\s*\([^)]+\))?$/);
         const titleLooksNative = /spicychat/i.test(document.title) || /^Chat with /i.test(document.title);
 
-        if (legacyFullTitleMatch) {
+        if (characterName) {
+            debugLog('[ChatTitle UPDATE]   - Title is ours; character name:', characterName);
+        } else if (legacyFullTitleMatch) {
             characterName = legacyFullTitleMatch[1];
             debugLog('[ChatTitle UPDATE]   - Extracted character name from legacy full title:', characterName);
         } else if (currentFullTitleMatch) {
@@ -4387,12 +5187,14 @@ button[data-testid="ContextCapIndicator-Button"] {
             // Both character name and label exist: "characterName (label)"
             const newTitle = `${characterName} (${label})`;
             debugLog('[ChatTitle UPDATE] Setting title to:', newTitle);
+            _saiTitleState = { path: location.pathname, name: characterName, written: newTitle };
             document.title = newTitle;
             debugLog('[ChatTitle UPDATE] Title set. Actual document.title:', document.title);
         } else if (characterName) {
             // Only character name exists (no label yet): just "characterName"
             const newTitle = characterName;
             debugLog('[ChatTitle UPDATE] No label yet, using character name only:', newTitle);
+            _saiTitleState = { path: location.pathname, name: characterName, written: newTitle };
             document.title = newTitle;
             debugLog('[ChatTitle UPDATE] Title set. Actual document.title:', document.title);
         } else {
@@ -4416,6 +5218,49 @@ button[data-testid="ContextCapIndicator-Button"] {
         }
     })();
     
+    // SpicyChat sets document.title again whenever it re-renders the page head (refreshing chat
+    // data, returning to the tab, client-side navigation), which brings back its own
+    // "Chat with {name} on SpicyChat". Watch for that and shorten it again. Our own titles
+    // ("{name}" / "{name} (label)") don't look native, so this can't loop.
+    let _titleWatchTimer = null;
+    function onTitleMaybeChanged() {
+        if (!cachedShowChatNameInTitle) return;
+        if (titleIsOurs()) return;   // our own write
+        const t = document.title || '';
+        if (!/^Chat with /i.test(t) && !/spicychat/i.test(t)) return;   // not SpicyChat's native title
+        clearTimeout(_titleWatchTimer);
+        _titleWatchTimer = setTimeout(() => {
+            debugLog('[ChatTitle] SpicyChat restored its own title — shortening again:', document.title);
+            updatePageTitle();
+        }, 150);
+    }
+    // Save & Refresh reloads only the tab it was pressed in; other open tabs follow the stored value.
+    try {
+        const _titleStorageAPI = (typeof browser !== 'undefined' ? browser : chrome);
+        _titleStorageAPI.storage.onChanged.addListener((changes, area) => {
+            if (area !== 'local' || !changes.showChatNameInTitle) return;
+            const v = changes.showChatNameInTitle.newValue;
+            cachedShowChatNameInTitle = v === true || v === 'true';
+            cacheInitialized = true;
+            if (!cachedShowChatNameInTitle) { clearTimeout(_titleWatchTimer); _titleWatchTimer = null; }
+            else onTitleMaybeChanged();
+        });
+    } catch (_) {}
+
+    // Watch the head only (not just <title>: React/Next can replace the <title> element itself).
+    // At document_start the head may not exist yet; watching the whole page instead would wake
+    // this on every streamed chat token, so wait for it.
+    function startTitleWatcher() {
+        if (!document.head) return false;
+        try {
+            new MutationObserver(onTitleMaybeChanged).observe(document.head, { childList: true, subtree: true, characterData: true });
+        } catch (e) {
+            debugLog('[ChatTitle] title watcher unavailable:', e && e.message);
+        }
+        return true;
+    }
+    if (!startTitleWatcher()) document.addEventListener('DOMContentLoaded', () => { startTitleWatcher(); onTitleMaybeChanged(); }, { once: true });
+
     // Also listen for setting changes to update the cache
     window.addEventListener('message', async (event) => {
         if (event.source !== window) return;
@@ -4679,18 +5524,24 @@ button[data-testid="ContextCapIndicator-Button"] {
                     if (currentSettings && currentSettings.model !== settings.model) {
                         // Model will change — suppress the first mismatch auto-regen
                         window.__suppressMismatchNext = true;
-                        changeModel(settings.model, (success, message) => {
-                            if (success) {
-                                showNotification(`✓ Profile loaded with model: ${settings.model}`);
-                            } else {
-                                showNotification(`⚠️ Settings loaded but model change failed: ${message}`, true);
-                            }
+                        // Wait for the model picker's answer: a profile whose model is no longer
+                        // offered must not be reported (or remembered) as loaded.
+                        const [ok, message] = await new Promise((resolve) => {
+                            const timer = setTimeout(() => resolve([false, 'the model picker did not respond']), 20000);
+                            changeModel(settings.model, (success, msg) => { clearTimeout(timer); resolve([success, msg]); });
                         });
-                        return true;
+                        if (ok) {
+                            showNotification(`✓ Profile loaded with model: ${settings.model}`);
+                            return 'model-changed';
+                        }
+                        window.__suppressMismatchNext = false;
+                        showNotification(`⚠️ Settings loaded but model change failed: ${message}`, true);
+                        return 'partial';
                     }
                 } catch (modelError) {
                     console.error('[Core] Error changing model:', modelError);
                     showNotification(`⚠️ Settings loaded but model change failed`, true);
+                    return 'partial';
                 }
             }
 
@@ -4811,7 +5662,14 @@ button[data-testid="ContextCapIndicator-Button"] {
                 if (profilesData[profileName]) {
                     const profileSettings = profilesData[profileName];
                     const autoChange = true; // Always auto-change model
-                    applySettings(profileSettings, autoChange);
+                    // Only remember and announce the profile once it actually applied (the
+                    // modal can close while the profile list is still loading).
+                    const applied = await applySettings(profileSettings, autoChange);
+                    if (!applied) {
+                        showNotification(`Couldn't load profile "${profileName}" — open Generation Settings and try again`, true);
+                        return;
+                    }
+                    if (applied === 'partial') return;   // applySettings already said what failed
                     await storage.set(LAST_PROFILE_KEY, profileName);
                     
                     // Poll for the Generation Settings modal to reappear, then scroll
@@ -5043,9 +5901,23 @@ button[data-testid="ContextCapIndicator-Button"] {
     // are defined at the top of the file for early injection and shared use
     const HIDE_FOR_YOU_KEY = 'enableHideForYou';
     const PAGE_JUMP_KEY = 'enablePageJump';
+    // Effective defaults when the key is absent. They must match what background.js seeds
+    // on install (both on); reads used to fall back to off, so a profile without the key
+    // (e.g. after storage was cleared) behaved differently from a fresh install.
+    const HIDE_FOR_YOU_DEFAULT = SAISettings.defaultOf(HIDE_FOR_YOU_KEY);
+    const PAGE_JUMP_DEFAULT = SAISettings.defaultOf(PAGE_JUMP_KEY);
     const COMPACT_GENERATION_KEY = 'enableCompactGeneration';
     const SIDEBAR_MIN_WIDTH_KEY = 'sidebarMinWidth';
-    const DEFAULT_SIDEBAR_MIN_WIDTH = 1000; // Default minimum page width for sidebar layout
+    const DEFAULT_SIDEBAR_MIN_WIDTH = SAISettings.defaultOf(SIDEBAR_MIN_WIDTH_KEY); // 1000 — see settings-schema.js
+    // The sidebar CSS (@media min-width: 1000px) and native-panel classification both
+    // require 1000px, so that is also the lowest usable setting. One normalizer for every
+    // read and write: values below the floor (older versions allowed 600), out of range,
+    // or not a number fall back to the default.
+    const SIDEBAR_MIN_WIDTH_FLOOR = 1000;
+    const SIDEBAR_MIN_WIDTH_MAX = 2000;
+    function normalizeSidebarMinWidth(value) {
+        return SAISettings.effective(SIDEBAR_MIN_WIDTH_KEY, typeof value === 'string' ? parseInt(value, 10) : value);
+    }
     
     let sidebarStyleElement = null;
     let composerLayoutStyleElement = null; // Composer CSS: same "chat pages only" gating as Sidebar Layout, see toggleSidebarLayout
@@ -5439,7 +6311,8 @@ button[data-testid="ContextCapIndicator-Button"] {
             const markedModals = document.querySelectorAll('[data-sai-generation-settings]');
             markedModals.forEach(modal => modal.removeAttribute('data-sai-generation-settings'));
         }
-        await storage.set(COMPACT_GENERATION_KEY, enable);
+        // No storage write: only page-load init calls this, with the stored value. Writing it
+        // back made an untouched default look like a local choice to Drive sync.
     }
     
     // Hide For You functionality
@@ -5573,7 +6446,8 @@ button[data-testid="ContextCapIndicator-Button"] {
                 hideForYouUrlObserver = null;
             }
         }
-        await storage.set(HIDE_FOR_YOU_KEY, enable);
+        // No storage write: only page-load init calls this, with the stored value. Writing it
+        // back made an untouched default look like a local choice to Drive sync.
     }
     
     // Page Jump functionality
@@ -5679,7 +6553,13 @@ button[data-testid="ContextCapIndicator-Button"] {
         const okButton = document.getElementById('page-jump-ok');
         const cancelButton = document.getElementById('page-jump-cancel');
         
-        function closeModal() { overlay.remove(); }
+        // The Escape listener lives on document, so every close path must remove it
+        // (it used to be removed only when Escape itself closed the dialog).
+        function escapeHandler(e) { if (e.key === 'Escape') closeModal(); }
+        function closeModal() {
+            document.removeEventListener('keydown', escapeHandler);
+            overlay.remove();
+        }
         
         function handleSubmit() {
             const pageNumber = parseInt(inputElement.value);
@@ -5699,12 +6579,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         overlay.addEventListener('click', async (e) => { if (e.target === overlay) closeModal(); });
         okButton.addEventListener('click', handleSubmit);
         inputElement.addEventListener('keypress', async (e) => { if (e.key === 'Enter') handleSubmit(); });
-        document.addEventListener('keydown', function escapeHandler(e) {
-            if (e.key === 'Escape') {
-                closeModal();
-                document.removeEventListener('keydown', escapeHandler);
-            }
-        });
+        document.addEventListener('keydown', escapeHandler);
     }
     
     function enhanceEllipsisButton() {
@@ -5762,19 +6637,16 @@ button[data-testid="ContextCapIndicator-Button"] {
                 pageJumpObserver = null;
             }
         }
-        await storage.set(PAGE_JUMP_KEY, enable);
+        // No storage write: only page-load init calls this, with the stored value. Writing it
+        // back made an untouched default look like a local choice to Drive sync.
     }
     
     // Initialize features on page load
     async function initializeStyles() {
         // PERFORMANCE: Batch all feature settings into a single storage read
-        const featureSettings = await storage.getMultiple({
-            [SIDEBAR_LAYOUT_KEY]: false,
-            [HIDE_FOR_YOU_KEY]: false,
-            [PAGE_JUMP_KEY]: false,
-            [COMPACT_GENERATION_KEY]: false,
-            [SIDEBAR_MIN_WIDTH_KEY]: DEFAULT_SIDEBAR_MIN_WIDTH
-        });
+        const featureSettings = await readSettings([
+            SIDEBAR_LAYOUT_KEY, HIDE_FOR_YOU_KEY, PAGE_JUMP_KEY, COMPACT_GENERATION_KEY, SIDEBAR_MIN_WIDTH_KEY
+        ]);
         
         const sidebarEnabled = featureSettings[SIDEBAR_LAYOUT_KEY];
         const hideForYouEnabled = featureSettings[HIDE_FOR_YOU_KEY];
@@ -5782,7 +6654,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         const compactGenerationEnabled = featureSettings[COMPACT_GENERATION_KEY];
         
         // Load sidebar minimum width setting
-        sidebarMinWidth = featureSettings[SIDEBAR_MIN_WIDTH_KEY];
+        sidebarMinWidth = normalizeSidebarMinWidth(featureSettings[SIDEBAR_MIN_WIDTH_KEY]);
         
         debugLog('[Core] Initializing with settings:', {
             sidebar: sidebarEnabled,
@@ -5861,14 +6733,6 @@ button[data-testid="ContextCapIndicator-Button"] {
         if (pageJumpEnabled) {
             await togglePageJump(true);
         }
-    }
-
-    // Function to inject S.AI Toolkit Settings menu item
-    // REMOVED: No longer injecting into contextual dropdown menu
-    // Toolkit is now accessible only via header icon
-    function injectToolkitMenuItem() {
-        // This function is intentionally left empty but kept for compatibility
-        // The toolkit settings are now only accessible via the header icon
     }
 
     // ---- Drive auth error helpers ----
@@ -6773,6 +7637,22 @@ button[data-testid="ContextCapIndicator-Button"] {
         return null;
     }
 
+    // Index of the newest saved failure that belongs to THIS chat, or -1. Matches the
+    // conversation id when both sides have one; otherwise (a brand-new chat whose
+    // first send failed, or a /chat/{character} URL) falls back to the character.
+    // Without this, Recover put another chat's text in this chat's composer.
+    function findRecoverableIndex(list) {
+        const conv = getCurrentConversationId();
+        const character = getCurrentCharacterId();
+        for (let i = list.length - 1; i >= 0; i--) {
+            const e = list[i];
+            if (!e || typeof e.message !== 'string') continue;
+            if (conv && e.conversationId) { if (e.conversationId === conv) return i; continue; }
+            if (character && e.characterId === character) return i;
+        }
+        return -1;
+    }
+
     // Inject the "Recover message" button next to Resubmit. Idempotent —
     // safe to call repeatedly from the periodic mutation observer.
     async function injectRecoverButtonIfNeeded() {
@@ -6782,7 +7662,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         if (banner.querySelector('.sai-recover-btn')) return;
 
         const failedMessages = await storage.get('failedMessages', []);
-        if (!Array.isArray(failedMessages) || failedMessages.length === 0) return;
+        if (!Array.isArray(failedMessages) || findRecoverableIndex(failedMessages) < 0) return;
 
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -6826,11 +7706,12 @@ button[data-testid="ContextCapIndicator-Button"] {
         ev.stopPropagation();
 
         const list = await storage.get('failedMessages', []);
-        if (!Array.isArray(list) || list.length === 0) {
-            showNotification('No saved message to recover');
+        const idx = Array.isArray(list) ? findRecoverableIndex(list) : -1;
+        if (idx < 0) {
+            showNotification('No saved message to recover for this chat');
             return;
         }
-        const entry = list[list.length - 1];
+        const entry = list[idx];
 
         // Find the chat input textarea. The reference chat-page has a single
         // <textarea placeholder="Message...">. We use that as the primary
@@ -6868,9 +7749,11 @@ button[data-testid="ContextCapIndicator-Button"] {
             showNotification('Message recovered');
         }
 
-        // Drop the recovered entry from the queue.
-        const updated = list.slice(0, -1);
-        await storage.set('failedMessages', updated);
+        // Drop the recovered entry (by id — re-read so a failure saved meanwhile is kept).
+        const latest = await storage.get('failedMessages', []);
+        if (Array.isArray(latest)) {
+            await storage.set('failedMessages', latest.filter(e => !(e && e.id === entry.id)));
+        }
 
         // Remove our button — the banner will go away on its own when
         // the user types or the site clears it, but the button has done
@@ -7638,19 +8521,34 @@ button[data-testid="ContextCapIndicator-Button"] {
         // Generate CSS for all registered images
         let imageCSSRules = '';
         for (const [imageUrl, entry] of imageRegistry) {
+            // Avatar URLs come from SpicyChat's API (or are our own data: URLs). Escape
+            // everything that could end the CSS string or the <style> element.
+            const cssUrl = String(imageUrl).replace(/[\\"'<>\s()]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
             imageCSSRules += `
         .${entry.cssClass} {
-            background-image: url("${imageUrl.replace(/"/g, '\\"')}");
+            background-image: url("${cssUrl}");
             background-size: cover;
             background-position: center;
         }`;
         }
         
-        // Format timestamp
-        const formatTime = (timestamp) => {
-            if (!timestamp) return '';
-            const date = new Date(timestamp);
-            return date.toLocaleString();
+        // Message time in ms. Same rule as timestampOf() in page-context.js, which the
+        // paginated export uses to order pages: createdAt or created_at, as a number,
+        // a numeric string, or a date string. NaN when absent or unparseable.
+        const messageTimeMs = (message) => {
+            const value = message?.createdAt ?? message?.created_at;
+            if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+            if (typeof value === 'string' && value.trim()) {
+                const numeric = Number(value);
+                return Number.isFinite(numeric) ? numeric : Date.parse(value);
+            }
+            return NaN;
+        };
+
+        // Format timestamp (blank rather than "Invalid Date" when unknown)
+        const formatTime = (ms) => {
+            if (!Number.isFinite(ms)) return '';
+            return new Date(ms).toLocaleString();
         };
         
         // Escape HTML
@@ -7681,7 +8579,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         };
         
         // Sort messages by createdAt
-        const sortedMessages = [...messages].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+        const sortedMessages = [...messages].sort((a, b) => (messageTimeMs(a) || 0) - (messageTimeMs(b) || 0));
         
         // Generate message HTML
         let messagesHTML = '';
@@ -7728,7 +8626,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                     <div class="message-header">
                         <span class="sender-name">${escapeHTML(senderName)}</span>
                         ${altIndicator}
-                        <span class="timestamp">${formatTime(msg.createdAt)}</span>
+                        <span class="timestamp">${formatTime(messageTimeMs(msg))}</span>
                     </div>
                     <div class="message-text">${formatContent(msg.content)}</div>
                 </div>
@@ -7759,8 +8657,8 @@ button[data-testid="ContextCapIndicator-Button"] {
             --text-color: ${style.isDark ? '#e5e5e5' : '#18181b'};
             --header-bg: ${style.isDark ? '#1a1a1a' : '#ffffff'};
             --message-bg: ${style.isDark ? '#1a1a1a' : '#ffffff'};
-            --user-message-bg: ${style.userMessageBg};
-            --bot-message-bg: ${style.aiMessageBg};
+            --user-message-bg: ${safeCssColor(style.userMessageBg) || 'transparent'};
+            --bot-message-bg: ${safeCssColor(style.aiMessageBg) || 'transparent'};
             --border-color: ${style.isDark ? '#333' : '#e2e2e2'};
             --timestamp-color: ${style.isDark ? '#6b7280' : '#71717a'};
             --accent-color: ${style.highlightBgColor};
@@ -7869,7 +8767,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             <h1>Chat with ${escapeHTML(botName)}</h1>
             ${characterTitle ? `<p class="subtitle">${escapeHTML(characterTitle)}</p>` : ''}
             <div class="export-info">
-                Exported on ${formatTime(exportedAt)} by S.AI Toolkit<br>
+                Exported on ${formatTime(Date.parse(exportedAt))} by S.AI Toolkit<br>
                 ${sortedMessages.length} messages
                 ${exportVerification?.countMismatch ? `<br>Native count: ${Number(exportVerification.nativeCount)} (differs from retrieved messages; ${exportVerification.predecessorLinksVerified ? 'predecessor links verified' : 'native count not verified'})` : ''}
             </div>
@@ -8833,38 +9731,18 @@ button[data-testid="ContextCapIndicator-Button"] {
         
         // State tracking
         // PERFORMANCE: Batch all modal settings into a single storage read
-        const modalSettings = await storage.getMultiple({
-            [SIDEBAR_LAYOUT_KEY]: false,
-            [SIDEBAR_MIN_WIDTH_KEY]: DEFAULT_SIDEBAR_MIN_WIDTH,
-            [COMPACT_GENERATION_KEY]: false,
-            [STYLE_OVERRIDES_KEY]: JSON.stringify(EMPTY_STYLE_OVERRIDES),
-            [HIDE_FOR_YOU_KEY]: false,
-            [PAGE_JUMP_KEY]: false,
-            'showGenerationStats': false,
-            'showModelDetails': true,
-            'compactStats': false,
-            'showTimestamp': false,
-            'highlightModelChanges': false,
-            'autoRegenOnMismatch': false,
-            'autoRegenOnShort': false,
-            'autoRegenMaxAttempts': 1,
-            'timestampDateFirst': true,
-            'timestamp24Hour': false,
-            [SHOW_MESSAGE_IDS_KEY]: false,
-            'showChatNameInTitle': false,
-            'nsfwToggleEnabled': false,
-            'messageRecoveryEnabled': false,
-            [ENABLE_GENERATION_PROFILES_KEY]: false,
-            [ROUNDED_PROFILE_IMAGES_KEY]: false,
-            [SWAP_CHECKBOX_POSITION_KEY]: false,
-            [SQUARE_MESSAGE_EDGES_KEY]: false,
-            [MEMORY_DOT_ENABLED_KEY]: true,
-            [MEMORY_DOT_COLOR_KEY]: '#ff3b3b',
-            [HIDE_CREATOR_KEY]: false
-        });
+        const modalSettings = await readSettings([
+            SIDEBAR_LAYOUT_KEY, SIDEBAR_MIN_WIDTH_KEY, COMPACT_GENERATION_KEY, STYLE_OVERRIDES_KEY,
+            HIDE_FOR_YOU_KEY, PAGE_JUMP_KEY, 'showGenerationStats', 'showModelDetails', 'compactStats',
+            'showTimestamp', 'highlightModelChanges', 'autoRegenOnMismatch', 'autoRegenOnShort',
+            'autoRegenMaxAttempts', 'timestampDateFirst', 'timestamp24Hour', SHOW_MESSAGE_IDS_KEY,
+            'showChatNameInTitle', 'nsfwToggleEnabled', 'messageRecoveryEnabled', ENABLE_GENERATION_PROFILES_KEY,
+            ROUNDED_PROFILE_IMAGES_KEY, SWAP_CHECKBOX_POSITION_KEY, SQUARE_MESSAGE_EDGES_KEY,
+            MEMORY_DOT_ENABLED_KEY, MEMORY_DOT_COLOR_KEY, HIDE_CREATOR_KEY
+        ]);
         
         let sidebarEnabled = modalSettings[SIDEBAR_LAYOUT_KEY];
-        let sidebarMinWidthValue = modalSettings[SIDEBAR_MIN_WIDTH_KEY];
+        let sidebarMinWidthValue = normalizeSidebarMinWidth(modalSettings[SIDEBAR_MIN_WIDTH_KEY]);
         let compactGenerationEnabled = modalSettings[COMPACT_GENERATION_KEY];
         // Style tab's individual color/background overrides (see STYLE_OVERRIDES_KEY)
         const styleOverrides = normalizeStyleOverrides(modalSettings[STYLE_OVERRIDES_KEY]);
@@ -8962,7 +9840,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                     <div class="sub-setting-row hidden" id="sidebar-min-width-row">
                         <div class="sub-setting-text" style="display: flex; align-items: center; gap: 8px;">
                             <div class="sub-setting-title">Minimum page width</div>
-                            <input type="number" id="sidebar-min-width-input" class="number-input" min="600" max="2000" step="50" autocomplete="off">
+                            <input type="number" id="sidebar-min-width-input" class="number-input" min="1000" max="2000" step="50" autocomplete="off">
                             <span style="font-size: 11px; color: #6b7280;">px</span>
                         </div>
                     </div>
@@ -9265,6 +10143,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                         </select>
                     </div>
                     <div id="drive-sync-status" class="drive-sync-status">Checking…</div>
+                    <div id="drive-auto-sync-status" class="drive-sync-status" style="display: none;"></div>
                     <div class="data-buttons" style="margin-top: 0.5rem;">
                         <button class="btn-data" id="drive-sync-btn">Sync Now</button>
                         <button class="btn-data" id="drive-reconnect-btn" style="display: none; color: #d97706; border-color: #d97706;">Reconnect Google</button>
@@ -9371,6 +10250,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                             <div class="data-buttons">
                                 <button class="btn-data" id="bg-check-btn">Check background</button>
                                 <button class="btn-data" id="bg-revive-btn">Try revive</button>
+                                <button class="btn-data" id="bg-selfreload-btn">Restart background page</button>
                                 <button class="btn-data" id="bg-reload-btn" style="color: #dc2626; border-color: #dc2626;">Restart extension</button>
                             </div>
                             <pre id="bg-experiment-output" style="margin-top: 0.5rem; padding: 0.5rem; max-height: 220px; overflow: auto; background: rgba(0,0,0,0.3); border-radius: 4px; color: #d1d5db; font-size: 10px; white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text;">Results appear here.</pre>
@@ -9594,6 +10474,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         const bgCheckBtn = shadow.querySelector('#bg-check-btn');
         const bgReviveBtn = shadow.querySelector('#bg-revive-btn');
         const bgReloadBtn = shadow.querySelector('#bg-reload-btn');
+        const bgSelfReloadBtn = shadow.querySelector('#bg-selfreload-btn');
         const bgExperimentOutput = shadow.querySelector('#bg-experiment-output');
         const showBgResult = (title, obj) => {
             bgExperimentOutput.textContent = new Date().toLocaleTimeString() + ' — ' + title + '\n' + JSON.stringify(obj, null, 1);
@@ -9620,7 +10501,9 @@ button[data-testid="ContextCapIndicator-Button"] {
             runBgAction(bgCheckBtn, 'Check background', async () => {
                 const out = { browser: isOrionOnIOS() ? 'Orion on iOS' : 'other', extensionUrl: runtimeAPI.runtime.getURL('') };
                 out.backgroundAnswersPing = await probeBackground();
-                out.heldStatsWaiting = Object.keys(await readHeldStats()).length;
+                out.statsDatabase = out.backgroundAnswersPing ? (await checkStatsDb()) || 'no answer' : 'skipped (no ping answer)';
+                out.lastDatabaseRecovery = _lastStatsDbHealth;
+                out.heldStatsWaiting = Object.keys((await readHeldStats()) || {}).length;
                 out.lastAutomaticCheck = _lastBackgroundHealth;
                 out.bridge = (await bridgeEnabled()) ? await bridgeCall('diagnose') : 'off (tick the box above to test it)';
                 return out;
@@ -9633,6 +10516,28 @@ button[data-testid="ContextCapIndicator-Button"] {
                 const alive = await reviveBackground(true);
                 const out = { before, after: alive, details: _lastBackgroundHealth };
                 if (alive) out.heldStatsDelivered = await flushHeldStats();
+                return out;
+            });
+        };
+        // Tests whether Orion honours a background-page reload: the boot id must change.
+        bgSelfReloadBtn.onclick = (e) => {
+            e.stopPropagation();
+            runBgAction(bgSelfReloadBtn, 'Restart background page', async () => {
+                const before = await checkStatsDb();
+                const res = await sendStatsMessage('SAI_DEBUG_BG_SELF_RELOAD', null, 0, 8000).catch(err => ({ error: err.message }));
+                const out = { before: before && { bootId: before.bootId, db: before.db }, request: res };
+                if (!res || !res.reloading) return out;
+                for (const wait of STATS_RELOAD_WAIT_MS) {
+                    await _sleep(wait);
+                    const after = await checkStatsDb();
+                    if (after && after.bootId !== res.bootId) {
+                        out.after = { bootId: after.bootId, db: after.db };
+                        out.result = 'background page restarted';
+                        if (_heldStatsMayExist) out.heldStatsDelivered = await flushHeldStats();
+                        return out;
+                    }
+                }
+                out.result = 'background page did NOT restart (same boot id) — Orion may ignore the reload';
                 return out;
             });
         };
@@ -9842,12 +10747,15 @@ button[data-testid="ContextCapIndicator-Button"] {
         debugLog('[Core] Installing comprehensive event barrier at shadow root (bubble phase)');
         const eventTypes = ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 
                            'touchstart', 'touchend', 'keydown', 'keyup', 'input', 'change'];
-        eventTypes.forEach(async eventType => {
+        // Once per shadow root: the root is reused across opens, and re-adding the barrier
+        // on every open stacked up duplicate listeners.
+        if (!shadow.__saiEventBarrier) eventTypes.forEach(eventType => {
             shadow.addEventListener(eventType, (e) => {
                 debugLog('[Core] Event barrier stopping propagation:', eventType, 'target:', e.target.id || e.target.className);
                 e.stopPropagation();  // Prevent event from escaping shadow DOM
             }, false); // Bubble phase - runs AFTER our handlers, stops events from leaving shadow DOM
         });
+        shadow.__saiEventBarrier = true;
         debugLog('[Core] Event barrier installed (bubble phase) for:', eventTypes.join(', '));
         
         // Tab switching logic
@@ -9973,7 +10881,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             debugLog('[Core] SIDEBAR MIN WIDTH INPUT CHANGED');
             const value = parseInt(e.target.value, 10);
             // If empty or invalid, will be set to default on save
-            if (!isNaN(value) && value >= 600 && value <= 2000) {
+            if (normalizeSidebarMinWidth(value) === value) {
                 sidebarMinWidthValue = value;
             }
             debugLog('[Core] Sidebar Min Width:', sidebarMinWidthValue);
@@ -10279,9 +11187,12 @@ button[data-testid="ContextCapIndicator-Button"] {
             debugLog('[Core] Hide Creator:', hideCreatorEnabled);
         };
 
-        // Close modal function
+        // Close modal function. The document-level Escape listener (added at the end of
+        // setup) is removed on EVERY close path, not only when Escape closed it.
+        const modalEscape = { fn: null };
         const closeModal = () => {
             syncProgressCallback = null;
+            if (modalEscape.fn) { document.removeEventListener('keydown', modalEscape.fn); modalEscape.fn = null; }
             debugLog('[Core] ===== CLOSE MODAL CALLED =====');
             debugLog('[Core] Current time:', Date.now());
             debugLog('[Core] Backdrop element:', backdrop);
@@ -10408,7 +11319,18 @@ button[data-testid="ContextCapIndicator-Button"] {
                 debugLog('[Core] Confirmed - clearing all data');
                 
                 try {
-                    await storage.clear();
+                    confirmClearBtn.disabled = true;
+                    confirmClearBtn.textContent = 'Clearing…';
+                    // Stats live in the background IndexedDB store, not storage.local — clear
+                    // them first (and the holding list, so nothing parked is replayed back in),
+                    // and only report success once BOTH stores confirmed the wipe.
+                    await clearHeldStats();
+                    const statsRes = await sendStatsMessage('SAI_STATS_CLEAR', null, 1, 30000);
+                    if (!statsRes || !statsRes.success) {
+                        throw new Error('the stats database did not confirm the wipe' + (statsRes && statsRes.error ? ` (${statsRes.error})` : ''));
+                    }
+                    await runtimeAPI.storage.local.clear();   // checked (the wrapper swallows errors)
+                    try { await sendStatsMessage('SAI_DRIVE_SET_AUTO_SYNC', { enabled: false }, 1, 5000); } catch (_) {}
                     debugLog('[Core] All data cleared');
                     showNotification('All data cleared! Refreshing...');
                     setTimeout(() => {
@@ -10416,6 +11338,8 @@ button[data-testid="ContextCapIndicator-Button"] {
                     }, 500);
                 } catch (error) {
                     console.error('[Core] Error clearing data:', error);
+                    confirmClearBtn.disabled = false;
+                    confirmClearBtn.textContent = 'Clear All Data';
                     alert('Error clearing data: ' + error.message);
                 }
             };
@@ -10537,6 +11461,37 @@ button[data-testid="ContextCapIndicator-Button"] {
                 }).finally(() => releaseDriveKeepalive());
             };
 
+            // ---- auto-sync status line + live refresh ----
+            // Shows when auto-sync last ran (or why it last failed), from driveAutoSyncStatus,
+            // which the background records on every automatic attempt. Both this line and the
+            // "Last synced" time follow storage changes, so an auto-sync that finishes while the
+            // panel is open shows up without reopening it.
+            const driveAutoSyncStatusEl = shadow.querySelector('#drive-auto-sync-status');
+            const renderAutoSyncStatus = async () => {
+                if (!driveAutoSyncStatusEl) return;
+                const p = await storage.getMultiple({ driveAutoSync: false, driveAutoSyncStatus: null, driveFileId: null });
+                if (!p.driveAutoSync) { driveAutoSyncStatusEl.style.display = 'none'; return; }
+                const st = p.driveAutoSyncStatus;
+                let text, color = '#9ca3af';
+                if (!p.driveFileId) text = 'Auto-sync starts after your first Sync Now.';
+                else if (!st || !st.at) text = 'Auto-sync: waiting for its first run.';
+                else if (st.ok) text = `Auto-sync last ran: ${new Date(st.at).toLocaleString()}`;
+                else { text = `Auto-sync last tried ${new Date(st.at).toLocaleString()} — ${st.message || 'failed'}`; color = '#d97706'; }
+                driveAutoSyncStatusEl.textContent = text;
+                driveAutoSyncStatusEl.style.color = color;
+                driveAutoSyncStatusEl.style.display = '';
+            };
+            const onDriveStorageChanged = (changes, area) => {
+                if (area !== 'local') return;
+                if (!driveSyncStatus.isConnected) { runtimeAPI.storage.onChanged.removeListener(onDriveStorageChanged); return; }
+                if (changes.driveLastSync && changes.driveLastSync.newValue && driveSyncBtn.textContent === 'Sync Now') {
+                    driveSyncStatus.textContent = `Last synced: ${new Date(changes.driveLastSync.newValue).toLocaleString()}`;
+                    driveSyncStatus.style.color = '#10b981';
+                }
+                if (changes.driveAutoSyncStatus || changes.driveAutoSync || changes.driveLastSync || changes.driveFileId) renderAutoSyncStatus();
+            };
+            runtimeAPI.storage.onChanged.addListener(onDriveStorageChanged);
+
             // ---- status display ----
             const updateDriveStatus = async () => {
                 const { driveLastSync, driveFileId } = await storage.getMultiple(['driveLastSync', 'driveFileId']);
@@ -10554,6 +11509,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                     driveDisconnectBtn.style.display = 'none';
                 }
                 const isConnected = !!(driveLastSync || driveFileId);
+                renderAutoSyncStatus();
                 driveReconnectBtn.style.display = 'none';
                 driveBackupSection.style.display = isConnected ? '' : 'none';
                 if (!isConnected) return;
@@ -10767,74 +11723,28 @@ button[data-testid="ContextCapIndicator-Button"] {
                     shadow.getElementById('import-progress-fill').style.width = pct + '%';
                 };
 
-                let generationProfilesValue = imported.generationProfiles;
-                let messageGenerationStatsValue = imported.messageGenerationStats;
-                if (typeof generationProfilesValue === 'object' && generationProfilesValue !== null) {
-                    generationProfilesValue = JSON.stringify(generationProfilesValue);
-                }
-                if (typeof messageGenerationStatsValue === 'object' && messageGenerationStatsValue !== null) {
-                    messageGenerationStatsValue = JSON.stringify(messageGenerationStatsValue);
-                }
-
-                const updates = {};
-                if (imported.enableSidebarLayout !== undefined) updates.enableSidebarLayout = imported.enableSidebarLayout;
-                if (imported.sidebarMinWidth !== undefined) updates.sidebarMinWidth = imported.sidebarMinWidth;
-                // Retired Custom Style data (enableCustomStyle/customStyleValues) in a backup
-                // is deliberately NOT restored. For a pre-1.3.1 backup, only the settings
-                // that survived (bubble BGs, button hover, background image) are derived
-                // from it, the same way the load-time migration does.
-                if (imported.styleOverrides !== undefined) {
-                    updates[STYLE_OVERRIDES_KEY] = JSON.stringify(normalizeStyleOverrides(imported.styleOverrides));
-                } else if (imported.customStyleValues !== undefined) {
-                    updates[STYLE_OVERRIDES_KEY] = JSON.stringify(deriveStyleOverridesFromLegacy(imported.enableCustomStyle === true, imported.customStyleValues));
-                }
-                if (imported.enableCompactGeneration !== undefined) updates.enableCompactGeneration = imported.enableCompactGeneration;
-                if (imported.enableHideForYou !== undefined) updates.enableHideForYou = imported.enableHideForYou;
-                if (imported.enablePageJump !== undefined) updates.enablePageJump = imported.enablePageJump;
-                if (imported.showGenerationStats !== undefined) updates.showGenerationStats = imported.showGenerationStats;
-                if (imported.showModelDetails !== undefined) updates.showModelDetails = imported.showModelDetails;
-                if (imported.compactStats !== undefined) updates.compactStats = imported.compactStats;
-                if (imported.showTimestamp !== undefined) updates.showTimestamp = imported.showTimestamp;
-                if (imported.timestampDateFirst !== undefined) updates.timestampDateFirst = imported.timestampDateFirst;
-                if (imported.timestamp24Hour !== undefined) updates.timestamp24Hour = imported.timestamp24Hour;
-                if (imported.showMessageIds !== undefined) updates.showMessageIds = imported.showMessageIds;
-                if (imported.showChatNameInTitle !== undefined) updates.showChatNameInTitle = imported.showChatNameInTitle;
-                if (imported.nsfwToggleEnabled !== undefined) updates.nsfwToggleEnabled = imported.nsfwToggleEnabled;
-                if (imported.messageRecoveryEnabled !== undefined) updates.messageRecoveryEnabled = imported.messageRecoveryEnabled;
-                if (imported.enableGenerationProfiles !== undefined) updates.enableGenerationProfiles = imported.enableGenerationProfiles;
-                if (imported.enableRoundedProfileImages !== undefined) updates.enableRoundedProfileImages = imported.enableRoundedProfileImages;
-                if (imported.swapCheckboxPosition !== undefined) updates.swapCheckboxPosition = imported.swapCheckboxPosition;
-                if (imported.squareMessageEdges !== undefined) updates.squareMessageEdges = imported.squareMessageEdges;
-                if (imported.highlightModelChanges !== undefined) updates.highlightModelChanges = imported.highlightModelChanges;
-                if (imported.autoRegenOnMismatch !== undefined) updates.autoRegenOnMismatch = imported.autoRegenOnMismatch;
-                if (imported.autoRegenOnShort !== undefined) updates.autoRegenOnShort = imported.autoRegenOnShort;
-                if (imported.autoRegenMaxAttempts !== undefined) updates.autoRegenMaxAttempts = imported.autoRegenMaxAttempts;
-                if (imported.memoryDotEnabled !== undefined) updates[MEMORY_DOT_ENABLED_KEY] = imported.memoryDotEnabled;
-                if (imported.memoryDotColor !== undefined) updates[MEMORY_DOT_COLOR_KEY] = imported.memoryDotColor;
-                if (imported.hideCreatorName !== undefined) updates[HIDE_CREATOR_KEY] = imported.hideCreatorName;
-                if (generationProfilesValue !== undefined) updates.generationProfiles = generationProfilesValue;
-                if (imported.lastSelectedProfile !== undefined) updates.lastSelectedProfile = imported.lastSelectedProfile;
-
                 const removeProgress = () => {
                     const ov = shadow.getElementById('import-progress-overlay');
                     if (ov) ov.remove();
                 };
 
                 try {
+                    // Validate everything before anything is written (throws naming the bad field).
+                    const { updates, stats: restoredStats } = buildImportUpdates(imported);
                     showProgress('Restoring settings…', 20);
                     await new Promise(r => setTimeout(r, 0));
 
-                    if (messageGenerationStatsValue !== undefined) {
-                        const importedStats = JSON.parse(messageGenerationStatsValue);
-                        const botCount = Object.keys(importedStats).length;
+                    if (restoredStats !== undefined) {
+                        const botCount = Object.keys(restoredStats).length;
                         showProgress(`Merging stats (${botCount} bots)…`, 45);
                         await new Promise(r => setTimeout(r, 0));
                         // Stats live in the background IndexedDB store — merge there (authoritative,
                         // collapses conversation level, never overwrites richer entries). Not written
-                        // to storage.local, so keep it out of `updates`. (Page reloads after restore,
-                        // so the content-side cache refreshes naturally.) Fail loudly if the merge
-                        // failed — never reload as if a failed stats restore succeeded.
-                        const mergeRes = await sendStatsMessage('SAI_STATS_IMPORT_MERGE', { stats: importedStats });
+                        // to storage.local. Fail loudly if the merge failed — never reload as if a
+                        // failed stats restore succeeded. Time-boxed: on Orion an unanswered merge
+                        // would otherwise leave the overlay up forever.
+                        await flushHeldStats();
+                        const mergeRes = await sendStatsMessage('SAI_STATS_IMPORT_MERGE', { stats: restoredStats }, 1, 5 * 60000);
                         if (!mergeRes || !mergeRes.success) {
                             throw new Error('Stats merge failed: ' + ((mergeRes && mergeRes.error) || 'unknown error'));
                         }
@@ -10842,7 +11752,7 @@ button[data-testid="ContextCapIndicator-Button"] {
 
                     showProgress('Saving…', 75);
                     await new Promise(r => setTimeout(r, 0));
-                    await storage.setMultiple(updates);
+                    await runtimeAPI.storage.local.set(updates);   // checked write (the wrapper swallows errors)
                     showProgress('Done! Reloading…', 100);
                     await new Promise(r => setTimeout(r, 0));
                     setTimeout(() => { window.location.reload(); }, 800);
@@ -10930,7 +11840,17 @@ button[data-testid="ContextCapIndicator-Button"] {
                 const intervalMinutes = parseInt(autoSyncIntervalSelect.value, 10);
                 autoSyncIntervalSelect.style.display = enabled ? '' : 'none';
                 await storage.setMultiple({ driveAutoSync: enabled, driveAutoSyncInterval: intervalMinutes });
-                await sendDriveMessage('SAI_DRIVE_SET_AUTO_SYNC', { enabled, intervalMinutes });
+                renderAutoSyncStatus();
+                try {
+                    const r = await sendDriveMessage('SAI_DRIVE_SET_AUTO_SYNC', { enabled, intervalMinutes });
+                    if (r && r.success === false) throw new Error(r.error || 'could not schedule auto-sync');
+                } catch (err) {
+                    // The preference is saved and the next background start re-creates the
+                    // schedule, and an open SpicyChat tab catches up when a sync is due — so
+                    // just say what happened.
+                    driveSyncStatus.textContent = 'Auto-sync saved, but scheduling failed: ' + (err.message || err);
+                    driveSyncStatus.style.color = '#d97706';
+                }
             };
             autoSyncToggle.onchange         = applyAutoSyncPref;
             autoSyncIntervalSelect.onchange = applyAutoSyncPref;
@@ -11002,10 +11922,20 @@ button[data-testid="ContextCapIndicator-Button"] {
                 // sync-scoped keepalive is needed here.
                 let _alreadyRunning = false;
                 try {
-                    await flushHeldStats();   // sync reads the background store; deliver parked stats first
-                    const result = await sendDriveMessage('SAI_DRIVE_SYNC', {
-                        syncStats, syncSettings, syncStyle
-                    });
+                    let result;
+                    if (USE_FOREGROUND_SYNC) {
+                        // MV2 (Firefox, Orion): this tab runs the sync step by step — see
+                        // runForegroundDriveSync. It flushes parked stats itself.
+                        result = await runForegroundDriveSync({
+                            interactive: true, syncStats, syncSettings, syncStyle,
+                            onProgress: (m) => { if (syncProgressCallback) syncProgressCallback(m); }
+                        });
+                    } else {
+                        await flushHeldStats();   // sync reads the background store; deliver parked stats first
+                        result = await sendDriveMessage('SAI_DRIVE_SYNC', {
+                            syncStats, syncSettings, syncStyle
+                        });
+                    }
                     debugLog('[Sync] SAI_DRIVE_SYNC result:', result);
                     if (result && result.success) {
                         if (result.syncedSettings) {
@@ -11058,40 +11988,18 @@ button[data-testid="ContextCapIndicator-Button"] {
                 };
                 try {
                     setBackupStatus('Reading settings…');
-                    const rawStorage = await sendDriveMessage('getSettings');
-                    const exportData = { ...rawStorage };
-                    if (typeof exportData.generationProfiles === 'string') {
-                        try { exportData.generationProfiles = JSON.parse(exportData.generationProfiles); } catch (_) {}
-                    }
-                    // Stats now live in the background IndexedDB store, NOT storage.local.
-                    // Pull the authoritative nested snapshot from the DB (getSettings only
-                    // carries the frozen legacy blob, which would be stale/empty). If the DB
-                    // read fails, ABORT the backup — never ship a silently empty-stats file.
+                    // Allowlist only (collectPortableSettings): exactly the settings a restore
+                    // applies. Never device state, tokens, or Message Recovery's captured text.
+                    const exportData = await collectPortableSettings(null);
+                    // Stats live in the background IndexedDB store. If the DB read fails, ABORT
+                    // the backup — never ship a silently empty-stats file.
                     setBackupStatus('Reading stats database…');
                     await flushHeldStats();   // include stats parked while the background was down
-                    const statsRes = await sendStatsMessage('SAI_STATS_EXPORT_ALL');
+                    const statsRes = await sendStatsMessage('SAI_STATS_EXPORT_ALL', null, 1, 2 * 60000);
                     if (!statsRes || !statsRes.success) {
                         throw new Error('Could not read stats from the database — backup aborted to avoid an incomplete file.');
                     }
                     exportData.messageGenerationStats = statsRes.stats || {};
-                    delete exportData.driveAccessToken;
-                    delete exportData.driveRefreshToken;
-                    delete exportData.driveTokenExpiry;
-                    delete exportData.driveFileId;
-                    delete exportData.driveLastSync;
-                    delete exportData.driveBackupFolderId;
-                    delete exportData.driveSyncStats;
-                    delete exportData.driveSyncSettings;
-                    delete exportData.driveSyncStyle;
-                    delete exportData.driveAutoSync;
-                    delete exportData.driveAutoSyncInterval;
-                    // Retired Custom Style data never goes into new backups
-                    delete exportData.enableCustomStyle;
-                    delete exportData.customStyleValues;
-                    delete exportData.styleOverridesMigration;   // per-device migration marker
-                    delete exportData.bridgeToken;               // per-device secret for the debug bridge
-                    delete exportData.experimentalBridge;
-                    delete exportData.pendingStatsRecords;   // internal holding list, already flushed above
 
                     // Upload from HERE, not the background page. A ~20 MB body sent
                     // from the WebKit/iOS background page freezes its event loop
@@ -11206,7 +12114,7 @@ button[data-testid="ContextCapIndicator-Button"] {
                 e.stopPropagation();
                 // Revoke at Google first (needs the tokens we're about to delete).
                 try { await sendDriveMessage('SAI_DRIVE_REVOKE'); } catch (_) {}
-                await storage.remove(['driveAccessToken', 'driveRefreshToken', 'driveTokenExpiry', 'driveFileId', 'driveLastSync', 'driveBackupFolderId']);
+                await storage.remove(['driveAccessToken', 'driveRefreshToken', 'driveTokenExpiry', 'driveFileId', 'driveLastSync', 'driveBackupFolderId', 'driveAutoSyncStatus', 'driveSyncLease', 'drivePendingAuth', 'driveSyncFinishedLease']);
                 driveBackupFolderUrl = null;
                 // Disable auto-sync and clear the alarm
                 autoSyncToggle.checked = false;
@@ -11223,10 +12131,7 @@ button[data-testid="ContextCapIndicator-Button"] {
             e.stopPropagation();
             
             // Handle sidebar min width - revert to default if empty/invalid
-            const minWidthInputValue = parseInt(sidebarMinWidthInput.value, 10);
-            const finalMinWidth = (!isNaN(minWidthInputValue) && minWidthInputValue >= 600 && minWidthInputValue <= 2000) 
-                ? minWidthInputValue 
-                : DEFAULT_SIDEBAR_MIN_WIDTH;
+            const finalMinWidth = normalizeSidebarMinWidth(sidebarMinWidthInput.value);
             
             // Read current checkbox states
             sidebarEnabled = sidebarCheckbox.checked;
@@ -11262,33 +12167,6 @@ button[data-testid="ContextCapIndicator-Button"] {
             memoryDotColor = memoryDotColorInput.value.trim() || '#ff3b3b';
             
             debugLog('[Core] Saving - Sidebar:', sidebarEnabled, 'SidebarMinWidth:', finalMinWidth, 'CompactGeneration:', compactGenerationEnabled, 'StyleOverrides:', styleOverrides, 'HideForYou:', hideForYouEnabled, 'PageJump:', pageJumpEnabled, 'ShowStats:', showStatsEnabled, 'ShowModelDetails:', showModelDetailsEnabled, 'ShowTimestamp:', showTimestampEnabled, 'TimestampFormat:', timestampDateFirst ? 'date@time' : 'time@date', 'ShowChatNameInTitle:', showChatNameInTitleEnabled, 'MemoryDot:', memoryDotEnabled, 'MemoryDotColor:', memoryDotColor);
-            await storage.set(SIDEBAR_LAYOUT_KEY, sidebarEnabled);
-            await storage.set(SIDEBAR_MIN_WIDTH_KEY, finalMinWidth);
-            await storage.set(COMPACT_GENERATION_KEY, compactGenerationEnabled);
-            await storage.set(STYLE_OVERRIDES_KEY, JSON.stringify(styleOverrides));
-            await storage.set(HIDE_FOR_YOU_KEY, hideForYouEnabled);
-            await storage.set(PAGE_JUMP_KEY, pageJumpEnabled);
-            await storage.set('showGenerationStats', showStatsEnabled);
-            await storage.set('showModelDetails', showModelDetailsEnabled);
-            await storage.set('compactStats', compactStatsEnabled);
-            await storage.set('showTimestamp', showTimestampEnabled);
-            await storage.set('timestampDateFirst', timestampDateFirst);
-            await storage.set('timestamp24Hour', timestamp24Hour);
-            await storage.set(SHOW_MESSAGE_IDS_KEY, showMessageIdsEnabled);
-            await storage.set('highlightModelChanges', highlightModelChangesEnabled);
-            await storage.set('autoRegenOnMismatch', autoRegenOnMismatchEnabled);
-            await storage.set('autoRegenOnShort', autoRegenOnShortEnabled);
-            await storage.set('autoRegenMaxAttempts', autoRegenMaxAttempts);
-            await storage.set('showChatNameInTitle', showChatNameInTitleEnabled);
-            await storage.set('nsfwToggleEnabled', nsfwToggleEnabled);
-            await storage.set('messageRecoveryEnabled', messageRecoveryEnabled);
-            await storage.set(HIDE_CREATOR_KEY, hideCreatorEnabled);
-            await storage.set(ROUNDED_PROFILE_IMAGES_KEY, roundedProfileImagesEnabled);
-            await storage.set(SWAP_CHECKBOX_POSITION_KEY, swapCheckboxPositionEnabled);
-            await storage.set(SQUARE_MESSAGE_EDGES_KEY, squareMessageEdgesEnabled);
-            await storage.set(ENABLE_GENERATION_PROFILES_KEY, enableGenerationProfilesEnabled);
-            await storage.set(MEMORY_DOT_ENABLED_KEY, memoryDotEnabled);
-            await storage.set(MEMORY_DOT_COLOR_KEY, memoryDotColor);
             // Debug log filters — Save-time fallback. The per-checkbox change/click handlers are
             // unreliable on WebKit/Orion (shadow-DOM checkboxes), so reconcile straight from the
             // DOM here, exactly like every other setting above. Without this, the in-memory
@@ -11298,9 +12176,56 @@ button[data-testid="ContextCapIndicator-Button"] {
             for (const [category, checkbox] of Object.entries(debugFilterCheckboxes)) {
                 if (checkbox) debugLogFilters[category] = checkbox.checked;
             }
-            await storage.set('debugLogFilters', debugLogFilters);
-            // Mark onboarding as seen when user saves settings
-            await storage.set('hasSeenOnboarding', true);
+            // One awaited write for every setting: either all of them are saved or none,
+            // and a failed write is reported instead of announcing success and reloading.
+            try {
+                const toSave = {
+                    [SIDEBAR_LAYOUT_KEY]: sidebarEnabled,
+                    [SIDEBAR_MIN_WIDTH_KEY]: finalMinWidth,
+                    [COMPACT_GENERATION_KEY]: compactGenerationEnabled,
+                    [STYLE_OVERRIDES_KEY]: JSON.stringify(styleOverrides),
+                    [HIDE_FOR_YOU_KEY]: hideForYouEnabled,
+                    [PAGE_JUMP_KEY]: pageJumpEnabled,
+                    'showGenerationStats': showStatsEnabled,
+                    'showModelDetails': showModelDetailsEnabled,
+                    'compactStats': compactStatsEnabled,
+                    'showTimestamp': showTimestampEnabled,
+                    'timestampDateFirst': timestampDateFirst,
+                    'timestamp24Hour': timestamp24Hour,
+                    [SHOW_MESSAGE_IDS_KEY]: showMessageIdsEnabled,
+                    'highlightModelChanges': highlightModelChangesEnabled,
+                    'autoRegenOnMismatch': autoRegenOnMismatchEnabled,
+                    'autoRegenOnShort': autoRegenOnShortEnabled,
+                    'autoRegenMaxAttempts': autoRegenMaxAttempts,
+                    'showChatNameInTitle': showChatNameInTitleEnabled,
+                    'nsfwToggleEnabled': nsfwToggleEnabled,
+                    'messageRecoveryEnabled': messageRecoveryEnabled,
+                    [HIDE_CREATOR_KEY]: hideCreatorEnabled,
+                    [ROUNDED_PROFILE_IMAGES_KEY]: roundedProfileImagesEnabled,
+                    [SWAP_CHECKBOX_POSITION_KEY]: swapCheckboxPositionEnabled,
+                    [SQUARE_MESSAGE_EDGES_KEY]: squareMessageEdgesEnabled,
+                    [ENABLE_GENERATION_PROFILES_KEY]: enableGenerationProfilesEnabled,
+                    [MEMORY_DOT_ENABLED_KEY]: memoryDotEnabled,
+                    [MEMORY_DOT_COLOR_KEY]: memoryDotColor,
+                    'debugLogFilters': debugLogFilters,
+                    'hasSeenOnboarding': true,
+                };
+                // Same checks as an imported backup (settings-schema.js). The memory dot color
+                // goes straight into CSS, so a value that isn't a color is refused, not saved.
+                const schemaKeys = Object.keys(toSave).filter(k => SAISettings.DEFS[k]);
+                const checked = SAISettings.sanitize(toSave, schemaKeys);
+                // The schema only filters characters; ask the browser whether it is a real color.
+                const dot = checked.values[MEMORY_DOT_COLOR_KEY];
+                if (dot && typeof CSS !== 'undefined' && CSS.supports && !CSS.supports('color', dot)) {
+                    checked.rejected.push(MEMORY_DOT_COLOR_KEY + ': "' + dot + '" is not a color the browser understands');
+                }
+                if (checked.rejected.length) throw new Error('a value is not valid — ' + checked.rejected.join('; '));
+                await storage.setMultipleChecked({ ...toSave, ...checked.values });
+            } catch (error) {
+                console.error('[Core] Saving settings failed:', error);
+                showNotification('Settings were not saved: ' + (error?.message || 'storage error') + '. Your changes are still in this dialog.', true);
+                return;
+            }
             debugLog('[Core] Settings saved to storage');
             showNotification('Settings saved! Refreshing...');
             setTimeout(() => {
@@ -11406,88 +12331,18 @@ button[data-testid="ContextCapIndicator-Button"] {
                     
                     // Get all data from extension storage
                     // PERFORMANCE: Batch all export settings into a single storage read
-                    const exportData = await storage.getMultiple({
-                        [SIDEBAR_LAYOUT_KEY]: false,
-                        [SIDEBAR_MIN_WIDTH_KEY]: DEFAULT_SIDEBAR_MIN_WIDTH,
-                        [STYLE_OVERRIDES_KEY]: JSON.stringify(EMPTY_STYLE_OVERRIDES),
-                        [COMPACT_GENERATION_KEY]: false,
-                        [HIDE_FOR_YOU_KEY]: false,
-                        [PAGE_JUMP_KEY]: false,
-                        'showGenerationStats': false,
-                        'showModelDetails': true,
-                        'compactStats': false,
-                        'showTimestamp': false,
-                        'highlightModelChanges': false,
-                        'autoRegenOnMismatch': false,
-                        'autoRegenOnShort': false,
-                        'autoRegenMaxAttempts': 1,
-                        'timestampDateFirst': true,
-                        'timestamp24Hour': false,
-                        [SHOW_MESSAGE_IDS_KEY]: false,
-                        'showChatNameInTitle': false,
-                        'nsfwToggleEnabled': false,
-                        'messageRecoveryEnabled': false,
-                        [ENABLE_GENERATION_PROFILES_KEY]: false,
-                        [ROUNDED_PROFILE_IMAGES_KEY]: false,
-                        [SWAP_CHECKBOX_POSITION_KEY]: false,
-                        [SQUARE_MESSAGE_EDGES_KEY]: false,
-                        [MEMORY_DOT_ENABLED_KEY]: true,
-                        [MEMORY_DOT_COLOR_KEY]: '#ff3b3b',
-                        [HIDE_CREATOR_KEY]: false,
-                        'generationProfiles': '{}',
-                        'lastSelectedProfile': ''
-                        // messageGenerationStats intentionally omitted — stats come from the
-                        // background IndexedDB store via SAI_STATS_EXPORT_ALL below, not storage.local.
-                    });
-                    
-                    debugLog('[Core] All values fetched. Building export object...');
-                    
-                    // Parse JSON strings for proper export format
-                    const generationProfilesParsed = JSON.parse(exportData['generationProfiles']);
-                    // Stats live in the background IndexedDB store now — pull the nested snapshot
-                    // from the DB (storage.local only holds the frozen legacy blob post-migration).
-                    // If the DB read fails, ABORT the export — never write a silently empty-stats file.
+                    // Shared allowlist (collectPortableSettings), with defaults so the file is a
+                    // complete snapshot. Canonical key names throughout — older files' aliases
+                    // (swapCheckboxPosition / squareMessageEdges) are still accepted on import.
+                    const allData = await collectPortableSettings(SAISettings.defaults(SAISettings.PORTABLE_KEYS));
+                    // Stats live in the background IndexedDB store. If the DB read fails, ABORT
+                    // the export — never write a silently empty-stats file.
                     await flushHeldStats();   // include stats parked while the background was down
-                    const statsRes = await sendStatsMessage('SAI_STATS_EXPORT_ALL');
+                    const statsRes = await sendStatsMessage('SAI_STATS_EXPORT_ALL', null, 1, 2 * 60000);
                     if (!statsRes || !statsRes.success) {
                         throw new Error('Could not read stats from the database — export aborted to avoid an incomplete file.');
                     }
-                    const messageGenerationStatsParsed = statsRes.stats || {};
-
-                    // Build the export object
-                    const allData = {
-                        enableSidebarLayout: exportData[SIDEBAR_LAYOUT_KEY],
-                        sidebarMinWidth: exportData[SIDEBAR_MIN_WIDTH_KEY],
-                        // (Retired Custom Style data is intentionally not exported.)
-                        styleOverrides: normalizeStyleOverrides(exportData[STYLE_OVERRIDES_KEY]),
-                        enableCompactGeneration: exportData[COMPACT_GENERATION_KEY],
-                        enableHideForYou: exportData[HIDE_FOR_YOU_KEY],
-                        enablePageJump: exportData[PAGE_JUMP_KEY],
-                        showGenerationStats: exportData['showGenerationStats'],
-                        showModelDetails: exportData['showModelDetails'],
-                        compactStats: exportData['compactStats'],
-                        showTimestamp: exportData['showTimestamp'],
-                        timestampDateFirst: exportData['timestampDateFirst'],
-                        timestamp24Hour: exportData['timestamp24Hour'],
-                        showMessageIds: exportData[SHOW_MESSAGE_IDS_KEY],
-                        showChatNameInTitle: exportData['showChatNameInTitle'],
-                        nsfwToggleEnabled: exportData['nsfwToggleEnabled'],
-                        messageRecoveryEnabled: exportData['messageRecoveryEnabled'],
-                        enableGenerationProfiles: exportData[ENABLE_GENERATION_PROFILES_KEY],
-                        enableRoundedProfileImages: exportData[ROUNDED_PROFILE_IMAGES_KEY],
-                        swapCheckboxPosition: exportData[SWAP_CHECKBOX_POSITION_KEY],
-                        squareMessageEdges: exportData[SQUARE_MESSAGE_EDGES_KEY],
-                        highlightModelChanges: exportData['highlightModelChanges'],
-                        autoRegenOnMismatch: exportData['autoRegenOnMismatch'],
-                        autoRegenOnShort: exportData['autoRegenOnShort'],
-                        autoRegenMaxAttempts: exportData['autoRegenMaxAttempts'],
-                        memoryDotEnabled: exportData[MEMORY_DOT_ENABLED_KEY],
-                        memoryDotColor: exportData[MEMORY_DOT_COLOR_KEY],
-                        hideCreatorName: exportData[HIDE_CREATOR_KEY],
-                        generationProfiles: generationProfilesParsed,  // Use parsed object
-                        lastSelectedProfile: exportData['lastSelectedProfile'],
-                        messageGenerationStats: messageGenerationStatsParsed  // Use parsed object
-                    };
+                    allData.messageGenerationStats = statsRes.stats || {};
                 
                 debugLog('[Core] Export object built:', Object.keys(allData));
                 debugLog('[Core] Export object full:', allData);
@@ -11594,99 +12449,39 @@ button[data-testid="ContextCapIndicator-Button"] {
                     try {
                         // Un-nest v2 grouped files (settings/style/stats) into the flat
                         // layout the apply logic below expects; flat files pass through.
-                        const imported = normalizeImportPayload(JSON.parse(e.target.result));
-                        debugLog('[Core] Parsed imported data:', Object.keys(imported));
-                        
-                        // Handle both old (double-encoded strings) and new (proper objects) formats
-                        let generationProfilesValue = imported.generationProfiles;
-                        let messageGenerationStatsValue = imported.messageGenerationStats;
-                        
-                        // If they're strings (old format), parse them; if already objects (new format), use as-is
-                        if (typeof generationProfilesValue === 'string') {
-                            debugLog('[Core] generationProfiles is string (old format), parsing...');
-                            generationProfilesValue = generationProfilesValue;  // Keep as string for storage
-                        } else if (typeof generationProfilesValue === 'object') {
-                            debugLog('[Core] generationProfiles is object (new format), stringifying for storage...');
-                            generationProfilesValue = JSON.stringify(generationProfilesValue);  // Convert to string for storage
-                        }
-                        
-                        if (typeof messageGenerationStatsValue === 'string') {
-                            debugLog('[Core] messageGenerationStats is string (old format), parsing...');
-                            messageGenerationStatsValue = messageGenerationStatsValue;  // Keep as string for storage
-                        } else if (typeof messageGenerationStatsValue === 'object') {
-                            debugLog('[Core] messageGenerationStats is object (new format), stringifying for storage...');
-                            messageGenerationStatsValue = JSON.stringify(messageGenerationStatsValue);  // Convert to string for storage
-                        }
-                        
-                        // Build updates object conditionally
-                        const updates = {};
-                        if (imported.enableSidebarLayout !== undefined) updates.enableSidebarLayout = imported.enableSidebarLayout;
-                        if (imported.sidebarMinWidth !== undefined) updates.sidebarMinWidth = imported.sidebarMinWidth;
-                        // Retired Custom Style data (enableCustomStyle/customStyleValues) in a backup
-                        // is deliberately NOT restored. For a pre-1.3.1 backup, only the settings
-                        // that survived (bubble BGs, button hover, background image) are derived
-                        // from it, the same way the load-time migration does.
-                        if (imported.styleOverrides !== undefined) {
-                            updates[STYLE_OVERRIDES_KEY] = JSON.stringify(normalizeStyleOverrides(imported.styleOverrides));
-                        } else if (imported.customStyleValues !== undefined) {
-                            updates[STYLE_OVERRIDES_KEY] = JSON.stringify(deriveStyleOverridesFromLegacy(imported.enableCustomStyle === true, imported.customStyleValues));
-                        }
-                        if (imported.enableCompactGeneration !== undefined) updates.enableCompactGeneration = imported.enableCompactGeneration;
-                        if (imported.enableHideForYou !== undefined) updates.enableHideForYou = imported.enableHideForYou;
-                        if (imported.enablePageJump !== undefined) updates.enablePageJump = imported.enablePageJump;
-                        if (imported.showGenerationStats !== undefined) updates.showGenerationStats = imported.showGenerationStats;
-                        if (imported.showModelDetails !== undefined) updates.showModelDetails = imported.showModelDetails;
-                        if (imported.compactStats !== undefined) updates.compactStats = imported.compactStats;
-                        if (imported.showTimestamp !== undefined) updates.showTimestamp = imported.showTimestamp;
-                        if (imported.timestampDateFirst !== undefined) updates.timestampDateFirst = imported.timestampDateFirst;
-                        if (imported.timestamp24Hour !== undefined) updates.timestamp24Hour = imported.timestamp24Hour;
-                        if (imported.showMessageIds !== undefined) updates.showMessageIds = imported.showMessageIds;
-                        if (imported.showChatNameInTitle !== undefined) updates.showChatNameInTitle = imported.showChatNameInTitle;
-                        if (imported.nsfwToggleEnabled !== undefined) updates.nsfwToggleEnabled = imported.nsfwToggleEnabled;
-                        if (imported.messageRecoveryEnabled !== undefined) updates.messageRecoveryEnabled = imported.messageRecoveryEnabled;
-                        if (imported.enableGenerationProfiles !== undefined) updates.enableGenerationProfiles = imported.enableGenerationProfiles;
-                        if (imported.enableRoundedProfileImages !== undefined) updates.enableRoundedProfileImages = imported.enableRoundedProfileImages;
-                        if (imported.swapCheckboxPosition !== undefined) updates.swapCheckboxPosition = imported.swapCheckboxPosition;
-                        if (imported.squareMessageEdges !== undefined) updates.squareMessageEdges = imported.squareMessageEdges;
-                        if (imported.highlightModelChanges !== undefined) updates.highlightModelChanges = imported.highlightModelChanges;
-                        if (imported.autoRegenOnMismatch !== undefined) updates.autoRegenOnMismatch = imported.autoRegenOnMismatch;
-                        if (imported.autoRegenOnShort !== undefined) updates.autoRegenOnShort = imported.autoRegenOnShort;
-                        if (imported.autoRegenMaxAttempts !== undefined) updates.autoRegenMaxAttempts = imported.autoRegenMaxAttempts;
-                        if (imported.memoryDotEnabled !== undefined) updates[MEMORY_DOT_ENABLED_KEY] = imported.memoryDotEnabled;
-                        if (imported.memoryDotColor !== undefined) updates[MEMORY_DOT_COLOR_KEY] = imported.memoryDotColor;
-                        if (imported.hideCreatorName !== undefined) updates[HIDE_CREATOR_KEY] = imported.hideCreatorName;
-                        if (generationProfilesValue !== undefined) updates.generationProfiles = generationProfilesValue;
-                        if (imported.lastSelectedProfile !== undefined) updates.lastSelectedProfile = imported.lastSelectedProfile;
+                        let parsed;
+                        try { parsed = JSON.parse(e.target.result); }
+                        catch (_) { throw new Error('This file is not valid JSON.'); }
+                        // Un-nest v2 grouped files (settings/style/stats) into the flat layout,
+                        // then validate EVERYTHING before writing anything (buildImportUpdates).
+                        const imported = normalizeImportPayload(parsed);
+                        const { updates, stats: importedStats } = buildImportUpdates(imported);
                         debugLog('[Core] Importing keys:', Object.keys(updates));
 
                         showImportProgress('Parsing import file…', 10);
                         await new Promise(r => setTimeout(r, 0));
 
-                        // Merge stats rather than overwrite — preserve any entries in
-                        // current storage that are not in (or are newer than) the backup.
-                        // Stats live in the background IndexedDB store; merge there
-                        // (authoritative, collapses conversation level, never overwrites
-                        // richer entries). Not written to storage.local, so keep it out of
-                        // `updates`. (Page reloads after import, so the cache refreshes.)
-                        if (messageGenerationStatsValue !== undefined) {
-                            const importedStats = JSON.parse(messageGenerationStatsValue);
+                        // Merge stats rather than overwrite — the background store keeps any
+                        // entry that is not in (or is richer than) the backup. Not written to
+                        // storage.local. (Page reloads after import, so the cache refreshes.)
+                        if (importedStats !== undefined) {
                             const botCount = Object.keys(importedStats).length;
                             showImportProgress(`Merging stats (${botCount} bots)…`, 35);
                             await new Promise(r => setTimeout(r, 0));
-
-                            const mergeRes = await sendStatsMessage('SAI_STATS_IMPORT_MERGE', { stats: importedStats });
+                            await flushHeldStats();
+                            const mergeRes = await sendStatsMessage('SAI_STATS_IMPORT_MERGE', { stats: importedStats }, 1, 5 * 60000);
                             if (!mergeRes || !mergeRes.success) {
                                 throw new Error('Stats merge failed: ' + ((mergeRes && mergeRes.error) || 'unknown error'));
                             }
-
                             debugLog('[Core] Stats merge requested:', botCount, 'bots');
                         }
 
                         showImportProgress('Saving to storage…', 70);
                         await new Promise(r => setTimeout(r, 0));
 
-                        // Apply all updates
-                        await storage.setMultiple(updates);
+                        // Checked write (the storage wrapper swallows errors): a failed write
+                        // must not be reported as "Done".
+                        await runtimeAPI.storage.local.set(updates);
                         debugLog('[Core] All data imported successfully');
 
                         showImportProgress('Done! Reloading…', 100);
@@ -11716,9 +12511,9 @@ button[data-testid="ContextCapIndicator-Button"] {
             if (e.key === 'Escape') {
                 debugLog('[Core] Escape key pressed');
                 closeModal();
-                document.removeEventListener('keydown', escapeHandler);
             }
         };
+        modalEscape.fn = escapeHandler;
         document.addEventListener('keydown', escapeHandler);
         
         debugLog('[Core] ===== MODAL SETUP COMPLETE =====');
@@ -11746,13 +12541,11 @@ button[data-testid="ContextCapIndicator-Button"] {
     // =============================================================================
 
     // CHECK ONBOARDING FIRST - before initializing anything else
-    // Get all storage to check if it's truly empty or has any toolkit settings
-    const allStorage = await (typeof browser !== 'undefined' ? browser : chrome).storage.local.get(null);
-    const storageKeys = Object.keys(allStorage);
-    
+    // Read only the flag we need: storage.local.get(null) here used to pull every stored
+    // value (once including a multi-megabyte legacy stats blob) into the page on every load.
+    const allStorage = await (typeof browser !== 'undefined' ? browser : chrome).storage.local.get('hasSeenOnboarding');
+
     debugLog('[Core] ===== ONBOARDING CHECK (BEFORE INIT) =====');
-    debugLog('[Core] All storage keys:', storageKeys);
-    debugLog('[Core] Storage contents:', allStorage);
     
     // Check if this is first run: no hasSeenOnboarding key OR it's explicitly false.
     // (Used to also re-show onboarding when the Classic Style key was missing as an
@@ -12051,7 +12844,7 @@ button[data-testid="ContextCapIndicator-Button"] {
         const hasToolkitModal = !!document.getElementById('toolkit-modal-root')?.shadowRoot?.querySelector('.backdrop');
         // A native dialog or viewer must never compete with our pinned panels.
         // Temporarily restore their native layout until the other dialog closes.
-        const active = !hasUnknown && !hasToolkitModal && !isNonChatPageForSidebar() && window.innerWidth >= 1000 ? known : new Map();
+        const active = !hasUnknown && !hasToolkitModal && !isNonChatPageForSidebar() && window.innerWidth >= sidebarMinWidth ? known : new Map();  // sidebarMinWidth is never below the CSS's 1000px
         // An ambiguous duplicate panel of the same kind is not safe to pin.
         for (const kind of ['generation', 'memories']) {
             const panels = Array.from(active).filter(([, type]) => type === kind);
@@ -14943,6 +15736,35 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
     for (const event of saiEarlyStatsEvents.splice(0)) {
         void handleSaiStatsEvent(event).catch(error => console.warn('[Stats] Startup event failed:', error.message));
     }
+
+    // Drive UI events (see dispatchDriveUiEvent): handled here because invalidateStatsCache,
+    // processMessagesForStats, showDriveAuthModal and showNotification are scoped to this function.
+    function handleDriveUiEvent(message) {
+        try {
+            if (message.type === 'SAI_DRIVE_SYNC_COMPLETE') {
+                debugLog('[Sync] SAI_DRIVE_SYNC_COMPLETE received — invalidating cache and re-rendering stats');
+                invalidateStatsCache();
+                setTimeout(() => processMessagesForStats(false), 300);
+            } else if (message.type === 'SAI_DRIVE_AUTH_REQUIRED') {
+                debugLog('[Sync] SAI_DRIVE_AUTH_REQUIRED received — showing auth modal');
+                driveAuthErrorMessage = 'Drive sync: sign-in required';
+                const sb = document.getElementById('sai-toolkit-sidebar-btn');
+                const mb = document.getElementById('sai-toolkit-mobile-btn');
+                if (sb) sb.style.color = '#dc2626';
+                if (mb) mb.style.color = '#dc2626';
+                showDriveAuthModal();
+            } else if (message.type === 'SAI_DRIVE_SIGNED_IN') {
+                // A Google sign-in finished after the background page was restarted mid-sign-in,
+                // so the sync that started it was lost. The tokens are stored; ask for a retry.
+                debugLog('[Sync] SAI_DRIVE_SIGNED_IN received');
+                showNotification('Signed in to Google Drive — tap Sync Now to finish syncing.');
+            }
+        } catch (error) {
+            console.warn('[Sync] Drive UI event failed:', message.type, error?.message);
+        }
+    }
+    saiDriveUiHandler = handleDriveUiEvent;
+    for (const message of saiEarlyDriveEvents.splice(0)) handleDriveUiEvent(message);
     } // End of initializeMainCode function
     
     // =============================================================================
@@ -15339,6 +16161,8 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             return;
         }
         _lastRenderedUpdateVersion = version;
+        // The pending flag is cleared only when the user acknowledges the modal (below) — a
+        // reload while the changelog loads or the modal is open must not lose the notes.
 
         const changelog = await loadChangelogData();
         const entry = changelog.find(e => e.version === version) || buildFallbackChangelogEntry(version);
@@ -15416,6 +16240,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         async function closeModal() {
             // Mark this version as seen
             await storage.set('lastSeenVersion', version);
+            try { await storage.remove('showUpdateNotification'); } catch (_) {}
             debugLog('[Core] Update notification dismissed, marked version as seen:', version);
             closeChangelogModal(root, backdrop, modal);
         }
@@ -15432,6 +16257,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         // root for us when the history modal builds its own).
         viewChangelogBtn.addEventListener('click', async () => {
             await storage.set('lastSeenVersion', version);
+            try { await storage.remove('showUpdateNotification'); } catch (_) {}
             debugLog('[Core] Update notification dismissed via View Changelog, marked version as seen:', version);
             showChangelogHistoryModal();
         });
@@ -15551,14 +16377,13 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             if (showUpdate) {
                 // Only show if user hasn't seen this version yet
                 if (newVersion && newVersion !== lastSeenVersion) {
-                    // Small delay to let page load first
+                    // Small delay to let page load first. The modal clears the pending flag
+                    // itself when it renders, so a reload before then keeps it pending.
                     setTimeout(() => showUpdateNotificationModal(newVersion), 1000);
                 } else {
                     debugLog('[Core] User has already seen version:', newVersion);
+                    await storage.remove('showUpdateNotification');
                 }
-
-                // Clear the flag regardless
-                await storage.remove('showUpdateNotification');
             } else {
                 debugLog('[Core] No update notification pending');
                 
@@ -15578,10 +16403,10 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                             const retryLastSeen = retryResult.lastSeenVersion;
                             
                             if (retryVersion && retryVersion !== retryLastSeen) {
-                                showUpdateNotificationModal(retryVersion);
+                                showUpdateNotificationModal(retryVersion);   // the flag is cleared when the user dismisses it
+                            } else {
+                                await storage.remove('showUpdateNotification');
                             }
-                            
-                            await storage.remove('showUpdateNotification');
                         }
                     } catch (err) {
                         // Ignore retry errors
@@ -15624,6 +16449,22 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
 
         debugLog('[Core] initializeMainCode completed');
 
+        // Decide about the one-time new-tab reload FIRST: anything scheduled on this page
+        // (the What's New modal, the changelog-history flag) would be cut off by it.
+        const isChatPage = location.href.includes('/chat') || location.href.includes('/messages');
+        const toolkitInjected = document.querySelector('sai-toolkit-modal') !== null;
+        debugLog('[Core] isChatPage:', isChatPage, 'toolkitInjected:', toolkitInjected);
+        if (isChatPage && (isNewTab || !toolkitInjected) && !hasAlreadyReloaded) {
+            debugLog('[Core] NEW TAB DETECTED or toolkit not injected - Setting reload flag and reloading...');
+            sessionStorage.setItem(RELOAD_FLAG_KEY, 'true');
+            // Use a small delay to ensure sessionStorage is written
+            setTimeout(() => {
+                debugLog('[Core] RELOADING NOW');
+                location.reload();
+            }, 100);
+            return;
+        }
+
         // Check for update notification after initialization
         await checkForUpdateNotification();
 
@@ -15641,32 +16482,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
             debugLog('[Core] Error checking openChangelogHistoryOnLoad flag:', err);
         }
 
-        // Only check on chat pages
-        const isChatPage = location.href.includes('/chat') || location.href.includes('/messages');
-        debugLog('[Core] isChatPage:', isChatPage);
-        
-        if (!isChatPage) {
-            debugLog('[Core] Not a chat page, skipping reload check');
-            return;
-        }
-        
-        // Check if our toolkit UI was actually injected
-        const toolkitInjected = document.querySelector('sai-toolkit-modal') !== null;
-        debugLog('[Core] toolkitInjected:', toolkitInjected);
-        
-        // If this is a new tab (fresh navigation) and we haven't reloaded yet, do it
-        // OR if the toolkit wasn't injected properly
-        if ((isNewTab || !toolkitInjected) && !hasAlreadyReloaded) {
-            debugLog('[Core] NEW TAB DETECTED or toolkit not injected - Setting reload flag and reloading...');
-            sessionStorage.setItem(RELOAD_FLAG_KEY, 'true');
-            // Use a small delay to ensure sessionStorage is written
-            setTimeout(() => {
-                debugLog('[Core] RELOADING NOW');
-                location.reload();
-            }, 100);
-        } else {
-            debugLog('[Core] Not a new tab or already reloaded, proceeding normally');
-        }
+        debugLog('[Core] Not a new tab or already reloaded, proceeding normally');
     }
     
     // Handle visibility changes - for prerendered pages or tabs opened in background
@@ -15705,127 +16521,15 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
                 debugLog('[Core] SAI_SHOW_CHANGELOG_HISTORY received');
                 showChangelogHistoryModal();
             }
-            if (message.type === 'SAI_DRIVE_SYNC_COMPLETE') {
-                debugLog('[Sync] SAI_DRIVE_SYNC_COMPLETE received — invalidating cache and re-rendering stats');
-                if (typeof invalidateStatsCache === 'function') invalidateStatsCache();
-                if (typeof processMessagesForStats === 'function') {
-                    setTimeout(() => processMessagesForStats(false), 300);
-                }
-            }
-            if (message.type === 'SAI_DRIVE_AUTH_REQUIRED') {
-                debugLog('[Sync] SAI_DRIVE_AUTH_REQUIRED received — showing auth modal');
-                driveAuthErrorMessage = 'Drive sync: sign-in required';
-                const sb = document.getElementById('sai-toolkit-sidebar-btn');
-                const mb = document.getElementById('sai-toolkit-mobile-btn');
-                if (sb) sb.style.color = '#dc2626';
-                if (mb) mb.style.color = '#dc2626';
-                showDriveAuthModal();
+            if (message.type === 'SAI_DRIVE_SYNC_COMPLETE' ||
+                message.type === 'SAI_DRIVE_AUTH_REQUIRED' ||
+                message.type === 'SAI_DRIVE_SIGNED_IN') {
+                // Handled inside initializeMainCode(), where the stats and modal helpers live.
+                dispatchDriveUiEvent(message);
             }
             if (message.type === 'SAI_SYNC_PROGRESS') {
                 debugLog(`[Sync] Progress [${message.stepNum}/${message.totalSteps}]: ${message.step}${message.detail ? ' — ' + message.detail : ''}`);
                 if (syncProgressCallback) syncProgressCallback(message);
-            }
-
-            // Drive download delegated from background page.
-            // The background page's fetch() freezes the JS event loop on Orion/WebKit
-            // iOS when a request stalls, making timeouts impossible. The background
-            // delegates large downloads here instead.
-            if (message.type === 'SAI_DRIVE_DOWNLOAD_REQ') {
-                const { token, fileId, storageKey } = message;
-                const t0 = Date.now();
-                const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
-
-                const sendProgress = (detail) => {
-                    _runtimeAPI.runtime.sendMessage({ type: 'SAI_DRIVE_DOWNLOAD_PROGRESS', detail }).catch(() => {});
-                    if (syncProgressCallback) syncProgressCallback({ type: 'SAI_SYNC_PROGRESS', step: 'Downloading from Drive…', stepNum: 3, totalSteps: 5, detail });
-                };
-
-                (async () => {
-                    try {
-                        sendProgress('fetching…');
-                        const res = await fetch(url, {
-                            headers: { Authorization: `Bearer ${token}` },
-                        });
-                        if (res.status === 401) throw new Error('DRIVE_AUTH_EXPIRED');
-                        if (!res.ok) throw new Error(`Drive read failed: ${res.status}`);
-                        sendProgress('reading response…');
-                        const buffer = await res.arrayBuffer();
-                        const totalBytes = buffer.byteLength;
-                        sendProgress(`parsing ${(totalBytes / 1048576).toFixed(1)} MB…`);
-                        const fullText = new TextDecoder().decode(buffer);
-                        const data = JSON.parse(fullText);
-
-                        await _runtimeAPI.storage.local.set({ [storageKey]: data });
-                        await _runtimeAPI.runtime.sendMessage({
-                            type: 'SAI_DRIVE_DOWNLOAD_DONE',
-                            bytes: totalBytes,
-                            durationMs: Date.now() - t0,
-                        });
-                    } catch (err) {
-                        debugLog('[Sync] content download error:', err.message);
-                        await _runtimeAPI.runtime.sendMessage({
-                            type: 'SAI_DRIVE_DOWNLOAD_ERROR',
-                            error: err.message,
-                        });
-                    }
-                })();
-            }
-
-            if (message.type === 'SAI_DRIVE_UPLOAD_REQ') {
-                const { token, fileId, folderId, fileName, storageKey } = message;
-                const t0 = Date.now();
-
-                const sendProgress = (detail) => {
-                    _runtimeAPI.runtime.sendMessage({ type: 'SAI_DRIVE_UPLOAD_PROGRESS', detail }).catch(() => {});
-                    if (syncProgressCallback) syncProgressCallback({ type: 'SAI_SYNC_PROGRESS', step: 'Uploading to Drive…', stepNum: 5, totalSteps: 5, detail });
-                };
-
-                (async () => {
-                    try {
-                        sendProgress('reading payload…');
-                        const stored = await _runtimeAPI.storage.local.get(storageKey);
-                        const data = stored[storageKey];
-                        if (!data) throw new Error('Upload payload missing from storage');
-                        const body = JSON.stringify(data);
-                        sendProgress(`uploading ${(body.length / 1048576).toFixed(1)} MB…`);
-
-                        let newFileId;
-                        if (fileId) {
-                            const res = await fetch(
-                                `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`,
-                                { method: 'PATCH', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body }
-                            );
-                            if (res.status === 401) throw new Error('DRIVE_AUTH_EXPIRED');
-                            if (!res.ok) throw new Error(`Drive update failed: ${res.status}`);
-                            newFileId = fileId;
-                        } else {
-                            const boundary = 'sai_toolkit_drive_boundary';
-                            const metaObj = { name: fileName, mimeType: 'application/json' };
-                            if (folderId) metaObj.parents = [folderId];
-                            const multipart = [
-                                `--${boundary}`, 'Content-Type: application/json; charset=UTF-8', '',
-                                JSON.stringify(metaObj),
-                                `--${boundary}`, 'Content-Type: application/json', '',
-                                body,
-                                `--${boundary}--`
-                            ].join('\r\n');
-                            const res = await fetch(
-                                'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
-                                { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart }
-                            );
-                            if (res.status === 401) throw new Error('DRIVE_AUTH_EXPIRED');
-                            if (!res.ok) throw new Error(`Drive create failed: ${res.status}`);
-                            const created = await res.json();
-                            newFileId = created.id;
-                        }
-
-                        sendProgress(`done in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
-                        await _runtimeAPI.runtime.sendMessage({ type: 'SAI_DRIVE_UPLOAD_DONE', newFileId });
-                    } catch (err) {
-                        debugLog('[Sync] content upload error:', err.message);
-                        await _runtimeAPI.runtime.sendMessage({ type: 'SAI_DRIVE_UPLOAD_ERROR', error: err.message });
-                    }
-                })();
             }
         });
     }
@@ -15836,7 +16540,7 @@ nav:not([style*="width: 54px"]) #sai-toolkit-sidebar-btn p {
         const api = typeof browser !== 'undefined' ? browser : chrome;
         const defaults = {
             showGenerationStats: false, showTimestamp: false, showMessageIds: false,
-            enableGenerationProfiles: false, generationProfiles: '{}', enableHideForYou: false,
+            enableGenerationProfiles: false, generationProfiles: '{}', enableHideForYou: true,  // matches the install seed in background.js
             messageRecoveryEnabled: false, enableSidebarLayout: false, styleOverrides: null,
             enableRoundedProfileImages: false, enableSquareMessageEdges: false
         };

@@ -55,17 +55,22 @@ extension/
 ```
 extension/
 ├── manifest.json           # Firefox MV2 manifest
-├── manifest.firefox.json   # Matching alternate Firefox MV2 manifest
-├── manifest.chrome.json    # Chrome/Edge MV3 manifest
-├── background.js           # Background service worker
-├── content.js              # Main content script (injected into pages)
-├── storage-wrapper.js      # Storage API wrapper (cross-browser)
-├── xhr-intercept.js        # Injected script for network interception (page context)
-├── page-context.js         # Injected script for debug/utility functions (page context)
-├── popup.html              # Settings popup UI
-├── popup.css               # Settings popup styling
-├── rules.json              # Feature rules and toggles
-├── privacy.md              # Privacy policy (local only)
+├── manifest.chrome.json    # Chrome/Edge MV3 manifest (the dev workflow may swap these;
+│                           #   build-spicychat.sh picks each by manifest_version)
+├── background.js           # Background page (MV2) / service worker (MV3): stats database
+│                           #   (IndexedDB), Google sign-in, Drive sync, install/update events
+├── content.js              # Main content script: UI, settings, features, export
+├── storage-wrapper.js      # browser.storage.local wrapper (cross-browser)
+├── settings-schema.js      # Every setting's default, type/range check, backup and Drive
+│                           #   sync membership (SAISettings); shared by page, background, popup
+├── extension-api.js        # Promise-based messaging/tab helpers for every browser (SAIExt)
+├── xhr-intercept.js        # Page-world script: observes chat traffic for stats and recovery
+├── page-context.js         # Page-world script: export pagination, Memories, debug helpers
+├── bridge.html / bridge.js # Debug Mode bridge to the stats database
+├── popup.html / .js / .css # Toolbar popup
+├── changelog.json          # Release notes shown in the update modal
+├── privacy.md              # Privacy policy
+├── TESTING.md              # Manual test checklist
 ├── README.md               # This documentation
 ├── icons/                  # Extension icons
 │   ├── icon-16.png
@@ -99,26 +104,37 @@ This extension is converted from the Tampermonkey userscript. Key differences:
 
 ## Storage & Privacy
 
-The extension uses `browser.storage.local` with unlimited storage permission, allowing you to:
-- Store unlimited generation profiles
-- Cache character and conversation data
-- Export and import chat history and statistics (all local, never sent externally)
-- Store large amounts of settings and preferences
-- Persist NSFW mode and other feature toggles locally
+Where data lives:
+- **Settings, generation profiles and style choices** — `browser.storage.local`
+  (`unlimitedStorage`).
+- **Generation statistics** — an IndexedDB database owned by the background
+  script, keyed by message ID. Each record holds the bot ID and the generation
+  settings (model, max tokens, temperature, top-p, top-k, role); no message text.
+- **Message Recovery** (opt-in) — the text of a send that failed, kept in
+  `browser.storage.local` until you recover or dismiss it. It is never included
+  in backups, exports or Drive sync.
 
-**Privacy:**
-- Settings and statistics are stored locally by default. Optional Google Drive synchronization and backups transmit selected data to the user's Google Drive account.
-- No personal or message content is collected or sent to any server
-- See `privacy.md` for full details
+Where data goes:
+- **Exports and Export All** create files on your device; nothing is uploaded.
+- **Google Drive sync and backups** (optional, off until you connect) upload the
+  scopes you choose — Stats, Settings, Style — to a file in your own Google
+  Drive, using the narrow `drive.file` permission.
+- **Google sign-in** goes through the toolkit's token broker (a Cloudflare
+  Worker), which adds the OAuth client secret and forwards the sign-in code or
+  refresh token to Google. It stores nothing. See `../token-broker/README.md`.
+- No message content is collected or sent to any other server. See `privacy.md`
+  for full details.
 
 
 ## Permissions
 
-- `storage`: Store settings, profiles, statistics, and export data
-- `unlimitedStorage`: Remove storage limits for profiles and data
-- `*://spicychat.ai/*`: Access and enhance SpicyChat pages
-- `scripting` (if required): Modify page UI and inject features
-- `webRequest` / `webRequestBlocking` (if required): Observe API responses for local statistics and export features
+- `storage`, `unlimitedStorage`: settings, profiles and recovery data
+- `*://spicychat.ai/*`: run on SpicyChat pages
+- `identity`: Google sign-in for Drive sync
+- `https://www.googleapis.com/*`, `https://oauth2.googleapis.com/*`: Drive and
+  Google token endpoints
+- `alarms`: scheduled auto-sync
+- `tabs`: find an open SpicyChat tab to run Drive sync and to show update notes
 
 
 ## License
@@ -137,4 +153,4 @@ Toolkit publishes `data-sai-toolkit-capabilities` on the document root (JSON, `s
 
 ### Release verification
 
-For 1.3.3, test both MV2 Firefox and MV3 Chrome packages with the checklist in `TESTING.md`. Native dialogs with unrecognized markup (including unsupported localized headings) intentionally retain their default layout. Export JSON includes `nativeMessageCount` and `exportVerification`; a connected retrieved history with a count discrepancy is not proof that every historical alternative still exists on the server.
+For each release, test both the MV2 Firefox and MV3 Chrome packages with the checklist in `TESTING.md`, including that release's own section. Native dialogs with unrecognized markup (including unsupported localized headings) intentionally retain their default layout. Export JSON includes `nativeMessageCount` and `exportVerification`; a connected retrieved history with a count discrepancy is not proof that every historical alternative still exists on the server.

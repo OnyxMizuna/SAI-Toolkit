@@ -1,5 +1,6 @@
-const runtimeAPI = typeof browser !== 'undefined' ? browser : chrome;
-const SPICY_RE = /:\/\/spicychat\.ai\//;
+// settings-schema.js and extension-api.js are loaded first (popup.html).
+const runtimeAPI = SAIExt.api;
+const SPICY_RE = SAIExt.SPICY_RE;
 
 // Translate raw/internal errors into plain English for the user; keep the
 // technical detail in the console (see feedback_verbose_user_errors).
@@ -14,16 +15,7 @@ function friendlyError(err) {
   return msg || 'Sync failed.';
 }
 
-// Resolve all open SpicyChat tabs. Prefer a URL-pattern query (we hold the host
-// permission); fall back to scanning every tab if the browser rejects it.
-async function getSpicyTabs() {
-  try {
-    const tabs = await runtimeAPI.tabs.query({ url: '*://spicychat.ai/*' });
-    if (Array.isArray(tabs)) return tabs;
-  } catch (_) { /* fall through */ }
-  const all = await runtimeAPI.tabs.query({});
-  return all.filter(t => t.url && SPICY_RE.test(t.url));
-}
+const getSpicyTabs = SAIExt.spicyTabs;
 
 document.addEventListener('DOMContentLoaded', async () => {
   // ---- Version ----
@@ -39,7 +31,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   let onSpicyTab = false;
   try {
-    const [activeTab] = await runtimeAPI.tabs.query({ active: true, currentWindow: true });
+    const [activeTab] = await SAIExt.queryTabs({ active: true, currentWindow: true });
     onSpicyTab = !!(activeTab && activeTab.url && SPICY_RE.test(activeTab.url));
   } catch (_) {}
 
@@ -74,7 +66,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const tabs = await getSpicyTabs();
     if (tabs.length) {
       for (const t of tabs) {
-        try { await runtimeAPI.tabs.sendMessage(t.id, { type: 'SAI_SHOW_CHANGELOG_HISTORY' }); } catch (_) {}
+        try { await SAIExt.sendTab(t.id, { type: 'SAI_SHOW_CHANGELOG_HISTORY' }); } catch (_) {}
       }
       await runtimeAPI.tabs.update(tabs[0].id, { active: true });
       if (tabs[0].windowId != null && runtimeAPI.windows) {
@@ -93,8 +85,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   // takes effect the next time the SpicyChat page loads/refreshes.
   const toggles = Array.from(document.querySelectorAll('input[data-key]'));
 
-  const keyDefaults = {};
-  toggles.forEach(t => { keyDefaults[t.dataset.key] = false; });
+  // Same read defaults as the page (settings-schema.js): Hide For You and Page Jump are ON when
+  // never set, so the popup must not show them as off.
+  const keyDefaults = SAISettings.defaults(toggles.map(t => t.dataset.key));
 
   try {
     const stored = await runtimeAPI.storage.local.get(keyDefaults);
@@ -127,18 +120,43 @@ document.addEventListener('DOMContentLoaded', async () => {
     syncStatus.classList.toggle('error', !!isError);
   };
 
+  // Auto-sync outcome line (driveAutoSyncStatus is recorded by the background on
+  // every automatic attempt) and live refresh of the "Last synced" time.
+  const autoStatus = document.getElementById('autoSyncStatus');
+  const renderAutoStatus = async () => {
+    if (!autoStatus) return;
+    try {
+      const p = await runtimeAPI.storage.local.get({ ...SAISettings.defaults(['driveAutoSync']), driveAutoSyncStatus: null, driveFileId: null });
+      const st = p.driveAutoSyncStatus;
+      if (!p.driveAutoSync) { autoStatus.hidden = true; return; }
+      autoStatus.hidden = false;
+      autoStatus.classList.remove('error');
+      if (!p.driveFileId) autoStatus.textContent = 'Auto-sync starts after your first sync.';
+      else if (!st || !st.at) autoStatus.textContent = 'Auto-sync: waiting for its first run.';
+      else if (st.ok) autoStatus.textContent = `Auto-sync last ran: ${new Date(st.at).toLocaleString()}`;
+      else { autoStatus.textContent = `Auto-sync last tried ${new Date(st.at).toLocaleString()} — ${st.message || 'failed'}`; autoStatus.classList.add('error'); }
+    } catch (_) { /* ignore */ }
+  };
+  runtimeAPI.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.driveLastSync && changes.driveLastSync.newValue && !syncBtn.disabled) {
+      setSyncStatus(`Last synced: ${new Date(changes.driveLastSync.newValue).toLocaleString()}`);
+    }
+    if (changes.driveAutoSyncStatus || changes.driveAutoSync || changes.driveFileId) renderAutoStatus();
+  });
+
   // Last sync time + auto-sync prefs
   try {
     const prefs = await runtimeAPI.storage.local.get({
       driveLastSync: null,
-      driveAutoSync: false,
-      driveAutoSyncInterval: 10
+      ...SAISettings.defaults(['driveAutoSync', 'driveAutoSyncInterval'])
     });
     if (prefs.driveLastSync) {
       setSyncStatus(`Last synced: ${new Date(prefs.driveLastSync).toLocaleString()}`);
     }
+    renderAutoStatus();
     autoSyncToggle.checked = !!prefs.driveAutoSync;
-    autoSyncSelect.value = String(prefs.driveAutoSyncInterval || 10);
+    autoSyncSelect.value = String(SAISettings.effective('driveAutoSyncInterval', prefs.driveAutoSyncInterval));
     autoSyncRow.hidden = !prefs.driveAutoSync;
   } catch (e) {
     console.error('[Popup] Failed to load Drive prefs:', e);
@@ -150,7 +168,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     setSyncStatus('');
 
     try {
-      const result = await runtimeAPI.runtime.sendMessage({ type: 'SAI_DRIVE_SYNC' });
+      const result = await SAIExt.sendRuntime({ type: 'SAI_DRIVE_SYNC' }, { retries: 1 });
       if (result && result.success) {
         const s = await runtimeAPI.storage.local.get('driveLastSync');
         setSyncStatus(`Synced at ${new Date(s.driveLastSync || Date.now()).toLocaleString()}`);
@@ -171,18 +189,20 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const applyAutoSync = async () => {
     const enabled = autoSyncToggle.checked;
-    const intervalMinutes = parseInt(autoSyncSelect.value, 10) || 10;
+    const intervalMinutes = SAISettings.effective('driveAutoSyncInterval', autoSyncSelect.value);
     autoSyncRow.hidden = !enabled;
     try {
       await runtimeAPI.storage.local.set({
         driveAutoSync: enabled,
         driveAutoSyncInterval: intervalMinutes
       });
-      await runtimeAPI.runtime.sendMessage({
+      const r = await SAIExt.sendRuntime({
         type: 'SAI_DRIVE_SET_AUTO_SYNC',
         enabled,
         intervalMinutes
       });
+      if (r && r.success === false) throw new Error(r.error || 'could not schedule auto-sync');
+      renderAutoStatus();
     } catch (e) {
       console.error('[Popup] Failed to apply auto-sync:', e);
       setSyncStatus(friendlyError(e), true);

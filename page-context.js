@@ -197,6 +197,7 @@ window.debugSAIToolkitStats = async function() {
         const listener = (event) => {
             if (event.data.type === 'SAI_DEBUG_STATS_RESPONSE') {
                 window.removeEventListener('message', listener);
+                if (event.data.denied) { console.warn('S.AI Toolkit: turn on Debug Mode to use this.'); resolve(null); return; }
                 const stats = event.data.stats;
                 console.log('=== MESSAGE STATS DEBUG ===');
                 console.log('Total messages with stats:', Object.keys(stats).length);
@@ -218,6 +219,14 @@ window.debugSAIToolkitStats = async function() {
     });
 };
 
+// Console wording for the toolkit's answer to a clear/import request.
+function reportConsoleOutcome(data, successText) {
+    if (data.outcome === 'done') console.log(successText);
+    else if (data.outcome === 'denied') console.warn('S.AI Toolkit: turn on Debug Mode to use this.');
+    else if (data.outcome === 'cancelled') console.log('S.AI Toolkit: cancelled — nothing was changed.');
+    else console.error('S.AI Toolkit: failed —', data.error || 'unknown error');
+}
+
 // Function to clear all message stats
 window.clearSAIToolkitStats = async function() {
     return new Promise((resolve) => {
@@ -226,8 +235,8 @@ window.clearSAIToolkitStats = async function() {
         const listener = (event) => {
             if (event.data.type === 'SAI_CLEAR_STATS_RESPONSE') {
                 window.removeEventListener('message', listener);
-                console.log('✅ All message stats cleared! Reload the page to rebuild from fresh data.');
-                resolve();
+                reportConsoleOutcome(event.data, '✅ All message stats cleared! Reload the page to rebuild from fresh data.');
+                resolve(event.data.outcome);
             }
         };
         window.addEventListener('message', listener);
@@ -242,13 +251,14 @@ window.exportSAIToolkitStats = async function(conversationId = null) {
         const listener = (event) => {
             if (event.data.type === 'SAI_EXPORT_STATS_RESPONSE') {
                 window.removeEventListener('message', listener);
+                if (event.data.denied) { console.warn('S.AI Toolkit: turn on Debug Mode to use this.'); resolve(null); return; }
                 const stats = event.data.stats;
                 const json = JSON.stringify(stats, null, 2);
                 const blob = new Blob([json], { type: 'application/json' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
-                a.download = filename;
+                a.download = conversationId ? `sai-toolkit-stats-${conversationId}.json` : `sai-toolkit-stats-${new Date().toISOString().slice(0, 10)}.json`;
                 a.click();
                 URL.revokeObjectURL(url);
                 // Stats exported
@@ -267,8 +277,8 @@ window.importSAIToolkitStats = async function(jsonData) {
         const listener = (event) => {
             if (event.data.type === 'SAI_IMPORT_STATS_RESPONSE') {
                 window.removeEventListener('message', listener);
-                console.log('✅ Stats imported successfully! Reload the page to see changes.');
-                resolve();
+                reportConsoleOutcome(event.data, '✅ Stats imported successfully! Reload the page to see changes.');
+                resolve(event.data.outcome);
             }
         };
         window.addEventListener('message', listener);

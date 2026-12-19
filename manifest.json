@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "S.AI Toolkit",
-  "version": "1.3.5",
+  "version": "1.3.7",
   "description": "Enhanced features for SpicyChat including generation profiles, sidebar layout, theme customization, and more",
   "permissions": [
     "storage",
@@ -20,6 +20,8 @@
       ],
       "js": [
         "storage-wrapper.js",
+        "settings-schema.js",
+        "extension-api.js",
         "content.js"
       ],
       "run_at": "document_start",
@@ -37,7 +39,7 @@
     "default_title": "S.AI Toolkit Settings"
   },
   "background": {
-    "scripts": ["background.js"]
+    "scripts": ["settings-schema.js", "extension-api.js", "background.js"]
   },
   "web_accessible_resources": [
     "page-context.js",

@@ -272,7 +272,17 @@ hide. Code is still intact; nothing to test here unless it's un-hidden.)
 
 - [ ] Toggle Stats / Settings / Style independently, Sync Now — confirm only
       the checked scopes actually change
-- [ ] Auto-sync on/off + interval
+- [ ] Auto-sync on/off + interval. With it on, the Data tab and the toolbar
+      popup show an "Auto-sync: …" line (last run time, or the error / skip
+      reason) and it updates live when a sync finishes, without reopening
+- [ ] Auto-sync keeps running after an extension **update** and a browser
+      restart (it used to stop silently): update, wait one interval with a
+      SpicyChat tab open, check the "Auto-sync" time moved
+- [ ] Auto-sync overdue while no SpicyChat tab was open: status says
+      "Skipped — no SpicyChat tab was open"; opening SpicyChat runs it within
+      ~20 s (the skip doesn't delay it)
+- [ ] Sync Now in two SpicyChat tabs at once: one syncs, the other says
+      "Sync already in progress"
 - [ ] Layout toggles "Selection Checkboxes on Right Side" and "Square Message
       Box Edges" carry over via "Settings" sync
 - [ ] Fresh install on a second device, then sync with **Style** checked
@@ -301,7 +311,15 @@ hide. Code is still intact; nothing to test here unless it's un-hidden.)
       in that backup
 - [ ] **Generation Profiles** — Export, Delete (with confirmation dialog)
 - [ ] **Clear All Data** — confirm the warning modal, confirm it actually
-      wipes everything
+      wipes everything: settings, profiles **and** generation stats (reload
+      a chat — no stats), and auto-sync is off afterwards
+- [ ] Importing a file with a wrong-typed value (e.g. edit a colour to
+      `"red; background:url(x)"`, or a toggle to `"yes"`) is refused with a
+      message naming the field, and nothing is changed
+- [ ] An export from 1.3.x that uses `swapCheckboxPosition` /
+      `squareMessageEdges` imports and turns those layout options on
+- [ ] Recover (lost chat recovery) restores the entry for **this** chat when
+      two chats with the same character have saved entries
 
 ### 4.4 Footer
 
@@ -359,8 +377,9 @@ right after bumping `manifest.json`'s version.
 - [ ] Temporarily delete a version's entry from `changelog.json` and trigger
       its notification — confirm an honest "not published yet" fallback
       appears instead of wrong/stale bullets, and no console errors
-- [ ] `grep -n CHANGELOG content.js` comes up empty (no hardcoded release
-      notes left in the file)
+- [ ] `changelog.json` has an entry whose `version` equals `manifest.json`'s
+      version (e.g. `jq -r '.[].version' changelog.json | grep -x "$(jq -r .version manifest.json)"`
+      prints it)
 
 ## 8. Chat export
 
@@ -455,6 +474,15 @@ It exists to learn what works on Orion for iOS; nothing in it is on by default.
       ("not authorised") and no hidden frame is used
 - [ ] `bridgeToken` and `experimentalBridge` are **not** in Drive backups
 
+### 11.2 Console stats helpers (Debug Mode only)
+
+- [ ] With Debug Mode **off**, `debugSAIToolkitStats()` /
+      `exportSAIToolkitStats()` in the page console do nothing and log that
+      Debug Mode is needed
+- [ ] With Debug Mode on, `exportSAIToolkitStats()` downloads
+      `sai-toolkit-stats-<date>.json`; `clearSAIToolkitStats()` and
+      `importSAIToolkitStats(...)` ask for confirmation first
+
 ## 12. iOS pass (iPhone/iPad Safari)
 
 The **iOS**-marked steps above, gathered for a phone-only run:
@@ -512,3 +540,159 @@ The **iOS**-marked steps above, gathered for a phone-only run:
 - [ ] Switch two separate groups with equal version counts; verify correct stored model per message; no attribution if identity remains ambiguous.
 - [ ] Export the reported 51/53 conversation in JSON and HTML. Retrieved rows must be downloadable with an uncertainty warning when links cannot verify completeness. Network failures or repeating nonterminal pages must still fail.
 - [ ] Live Chrome, Firefox desktop and Android, Orion; Toolkit alone and with QoL. Keep generated images and attachment dialogs native.
+
+## 1.3.6 checks — Drive sync, auto-sync and stats on Orion
+
+- [ ] **Orion (iOS)**: Sync Now with a large stats set (~20 MB file) finishes
+      and the progress line moves through Downloading → Merging N / M →
+      Uploading. Switch apps for a minute mid-sync and come back: it either
+      finishes or fails with a clear message, and the next Sync Now works
+      (no permanent "Sync already in progress")
+- [ ] **Orion (iOS)**: first Connect / Reconnect Google — switch away during
+      Google's consent and come back; sign-in still completes (or asks to
+      sign in again) instead of hanging
+- [ ] **Orion (iOS)**: with the background page dead, generate messages, then
+      force-quit and reopen Orion — the stats appear on those messages
+- [ ] Two tabs generating while the background is down: after recovery,
+      stats from both tabs are present
+- [ ] Upgrade from 1.3.5 with a long-time profile: stats still display, and
+      the old `messageGenerationStats` value is gone from extension storage
+      after the first start (storage size drops)
+- [ ] Turning on auto-sync on a browser that can't schedule it shows an error
+      instead of "waiting for its first run"
+- [ ] Auto-regenerate (short reply) then switch to another chat within 1–2 s:
+      the other chat's reply is **not** regenerated
+- [ ] Story Mode: regenerate a reply — the new version keeps the same `#N`
+- [ ] Select a generation profile and close Generation Settings at once: no
+      "Loaded profile" message unless it actually applied
+- [ ] **Drive events reach the page** (Codex whole-codebase review #12): with
+      a chat open, run auto-sync or Sync Now from the toolbar popup — the
+      visible message stats refresh afterwards without a page reload. Revoke
+      the toolkit's Google access and let auto-sync run: the "Google Drive
+      Sign-in Required" modal appears and the toolkit button turns red, with
+      no `ReferenceError` in the console
+- [ ] **Replies are not slowed by the toolkit** (#9): open a chat and send a
+      message — the reply appears as fast as with the toolkit disabled, and
+      generation stats still attach to it
+- [ ] **Message Recovery only saves failed sends** (#10): with recovery on,
+      send several messages that succeed, then force one failure — only the
+      failed message is offered by Recover (Debug Mode:
+      `failedMessages` in storage holds just that one). With recovery
+      **off**, a failed send stores nothing
+- [ ] **Save & Refresh reports failed saves** (#11): normal save still shows
+      "Settings saved! Refreshing..." and every changed setting survives the
+      reload (spot-check a Layout, Stats, Style and Debug-filter setting)
+- [ ] **Style migration** (#11): upgrading from 1.3.0 or earlier with a Custom
+      Style still carries the colours over (see 2.4); a fresh install still
+      writes no Style settings
+- [ ] **Sidebar minimum width** (#13): the field won't accept values below
+      1000; a stored value below 1000 from an older version is treated as 1000;
+      with 1200 set, a 1100px-wide window keeps native dialogs and a 1300px
+      window pins them
+- [ ] **HTML export timestamps** (#14): every message in an HTML export shows
+      a date/time (no blanks, no "Invalid Date"), messages are in order, and
+      the footer shows the export time
+- [ ] **Token broker** (#18, after deploying it): first sign-in and silent
+      refresh still work; revoking access still leads to the sign-in prompt
+      (Google's `invalid_grant` still reaches the extension)
+- [ ] **Hide For You / Page Jump defaults** (Codex #6): on a profile where
+      those keys are absent (Debug Mode: remove `enableHideForYou` and
+      `enablePageJump` from extension storage, reload), both features are
+      **on** and show as checked in the settings dialog — same as a fresh
+      install. A user who turned them off keeps them off
+- [ ] **Removed dead code** (Codex #16): the release zips no longer contain
+      `rules.json`, and the extension loads with no manifest warnings; chat
+      stats, tab titles and Message Recovery still work
+
+## 1.3.7 checks — stats database self-heal on Orion
+
+- [ ] **Orion (iOS), Debug Mode → Restart background page**: the result says
+      "background page restarted" with a different boot id before/after. If it
+      says "did NOT restart", Orion ignores the reload and the automatic fix
+      can't work on this device — report it
+- [ ] **Orion (iOS)**: after Restart background page, the extension still works
+      in the open SpicyChat tab without a page refresh (stats save, Drive Sync
+      Now works)
+- [ ] **Orion (iOS)**: leave Orion in the background for a long while (hours),
+      come back and generate. If the database had been cut off, the console
+      shows `[Stats] Database health: recovered` and the new stats appear
+      without a force-quit or an alert
+- [ ] Debug Mode → Check background shows `statsDatabase.db: "ok"` on a healthy
+      browser, and on Chrome (MV3) a dead database reports
+      `blocked: "not a background page"` instead of reloading
+- [ ] The background never reloads itself during a Drive sync or a Google
+      sign-in (start Sync Now, then press Restart background page: it reports
+      `blocked: "Drive sync running"`)
+- [ ] It reloads at most once every 3 minutes and 3 times an hour: press
+      Restart background page twice quickly — both work (the button skips the
+      limit), but the automatic path then waits (`bgSelfReloads` in extension
+      storage lists each reload with its reason)
+- [ ] When the reload can't help, the alert names the database problem and the
+      reason, once per page load
+- [ ] Press Restart background page and Sync Now within a second of each other:
+      either the restart is called off (console: "reload called off: Drive sync
+      running") and the sync completes, or the sync says to try again and works
+      a few seconds later — never a sync stuck "already in progress"
+- [ ] After the background restarted on its own (no alert), switching back to
+      the SpicyChat tab redraws stats that had failed to load
+
+## 1.3.7 checks — chat name in title
+
+- [ ] With **Show Chat Name in Title** on, open a labelled chat: the tab shows
+      `{name} ({label})`
+- [ ] Leave the tab for a few minutes, switch away and back, and send a few
+      messages: the title stays short (Debug Mode console: "SpicyChat restored
+      its own title — shortening again" when SpicyChat had reset it)
+- [ ] Switch to another chat from the sidebar: the title never shows the
+      previous chat's label
+- [ ] Turn the setting off and open another chat: the title is left as
+      SpicyChat sets it
+- [ ] With two SpicyChat tabs open, turn the setting off and save in one: in
+      the other tab, the next SpicyChat title change is no longer shortened
+- [ ] A character whose name contains "SpicyChat" (or starts with "Chat
+      with"): the name is kept whole and its label still appears
+
+## 1.3.7 checks — stats after a generated image
+
+- [ ] In a chat with stats showing, generate an image (Conversation Image),
+      then send a message or press continue: the new reply gets its stats
+      without a page reload (Debug Mode console: "Added image message to
+      index map")
+- [ ] Regenerate the image (it shows 2/2), then continue: stats still appear,
+      and the image is indexed only once ("already indexed")
+- [ ] Reload the page: every message, including the ones after the image,
+      shows the same stats as before the reload
+- [ ] Regenerate a reply, switch to an older version with the arrows (e.g.
+      1/2), then press Continue: the new reply gets its stats, and so do the
+      messages after it, without a reload
+
+## 1.3.7 checks — settings schema and messaging (refactor phase: settings-schema.js, extension-api.js)
+
+- [ ] **Load**: the extension loads with no console errors in Firefox (MV2),
+      Chrome (MV3 service worker) and Orion; `SAISettings` and `SAIExt` exist
+      in the content script console (Firefox: select the extension's context)
+- [ ] **Popup, fresh profile** (or remove `enableHideForYou` / `enablePageJump`
+      from extension storage): Hide For You and Page Jump show as **on**, the
+      same as the settings dialog
+- [ ] **Popup**: Sync now, auto-sync on/off and the interval still work; What's
+      New opens the changelog in the SpicyChat tab
+- [ ] **Fresh install**: extension storage holds no settings keys until you
+      change one (only `lastSeenVersion`); every feature behaves as before
+- [ ] **New device, Drive Sync with Settings ticked**: your synced settings are
+      adopted (e.g. Show Timestamp turned on elsewhere is on here after the
+      sync and a refresh)
+- [ ] **Compact stats** syncs through Drive (change it on one device, sync both)
+- [ ] **Save & Refresh** with Memory Dot color `red;}` or `#ggg` shows
+      "Settings were not saved … memoryDotColor" and keeps the dialog open; a
+      normal color saves
+- [ ] **Drive sync on a device with a bad stored value** (set `memoryDotColor`
+      to `red;` in extension storage): a valid synced color replaces it
+- [ ] **Import** an Export All file from 1.3.6 and an old file that uses
+      `swapCheckboxPosition` / `squareMessageEdges`: both import, and the
+      two checkboxes show the imported values
+- [ ] **Import** a file with `"showTimestamp": "yes"`: refused with the key
+      named, nothing changed
+- [ ] **Drive sync events**: on Firefox/Orion, after Sync Now from the popup
+      the page's stats refresh, and a revoked Google access shows the sign-in
+      notice (these broadcasts now go through extension-api.js)
+

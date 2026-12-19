@@ -1,5 +1,27 @@
 [
   {
+    "version": "1.3.7",
+    "date": "December 19, 2026",
+    "features": [
+      "(iOS/Orion): Generation stats now fix themselves when they stop saving after Orion has been in the background. No more force-quitting Orion",
+      "Generation stats no longer stop showing after you generate an image, or after you pick another version of a reply and press Continue",
+      "Show Chat Name in Title: the short title no longer switches back to \"Chat with … on SpicyChat\" after a while",
+      "Drive Sync now also syncs the Compact stats setting, and a new device picks up your synced settings on its first sync",
+      "Small fixes: the toolbar popup shows Hide For You and Page Jump correctly, and Settings won't save an invalid Memory Dot color"
+    ]
+  },
+  {
+    "version": "1.3.6",
+    "date": "December 18, 2026 (Hotfix)",
+    "features": [
+      "Auto-sync works again: it no longer stops after an extension update or a browser restart, catches up when you open SpicyChat after it was due, and the Data tab and toolbar popup show when it last ran (or why it didn't), updating live",
+      "(iOS/Orion): Drive Sync is much sturdier: the page now does the heavy lifting in small steps, so the extension's background page getting shut down mid-sync no longer breaks it, and a stalled download or upload now times out with a clear message",
+      "(iOS/Orion): Google sign-in on Orion survives the background page being restarted while you're on Google's consent screen",
+      "(iOS/Orion): Generation statistics are less likely to be lost when Orion shuts down the background page: they're parked safely right away, even with several SpicyChat tabs open, and saved once it's back. A large old copy of your stats left over from before 1.0.70 is cleaned up, which lightens the load on iOS",
+      "Import, Export and backups have been tightened up: malformed files are rejected with a clear message, and the contents are validated more thoroughly."
+    ]
+  },
+  {
     "version": "1.3.5",
     "date": "December 16, 2026 (Hotfix)",
     "features": [

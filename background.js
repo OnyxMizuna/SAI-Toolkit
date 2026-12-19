@@ -5,6 +5,13 @@
 
 const storageAPI = typeof browser !== 'undefined' ? browser : chrome;
 
+// Shared modules. The MV2 background page lists them before this file in the manifest; the MV3
+// service worker has a single entry point, so it pulls them in here (classic importScripts,
+// synchronous, before any listener below is registered).
+if (typeof SAISettings === 'undefined' && typeof importScripts === 'function') {
+    importScripts('settings-schema.js', 'extension-api.js');
+}
+
 // =============================================================================
 // DRIVE SYNC
 // =============================================================================
@@ -38,26 +45,14 @@ const BACKUP_FOLDER_NAME    = 'S.AI Toolkit';
 const BACKUP_FILE_PREFIX    = 'sai-toolkit-backup-';
 const AUTO_SYNC_ALARM_NAME  = 'driveAutoSync';
 
-// Keys included in each sync section
-const SETTINGS_SYNC_KEYS = [
-    'enableSidebarLayout', 'sidebarMinWidth',
-    'enableCompactGeneration', 'enableHideForYou', 'enablePageJump',
-    'showGenerationStats', 'showModelDetails', 'showTimestamp',
-    'timestampDateFirst', 'timestamp24Hour', 'showMessageIds',
-    'showChatNameInTitle', 'nsfwToggleEnabled', 'messageRecoveryEnabled',
-    'enableGenerationProfiles', 'enableRoundedProfileImages',
-    'enableSwapCheckboxPosition', 'enableSquareMessageEdges',
-    'highlightModelChanges', 'autoRegenOnMismatch', 'autoRegenOnShort',
-    'autoRegenMaxAttempts',
-    'memoryDotEnabled', 'memoryDotColor', 'hideCreatorName',
-    'generationProfiles', 'lastSelectedProfile'
-];
-// Style tab's individual overrides (bubble BGs, button hover, background image).
-// The retired Custom Style keys (enableCustomStyle/customStyleValues) are NOT
-// synced: they're kept per-device only until the user exports + clears them,
-// and pulling them back down from Drive would resurrect cleared data. Any copy
-// already in the Drive file is dropped the next time Style is synced.
-const STYLE_SYNC_KEYS = ['styleOverrides'];
+// Keys included in each Drive sync section: settings-schema.js decides (`sync` field), so a
+// setting added there is synced, validated and backed up in one place.
+// The retired Custom Style keys (enableCustomStyle/customStyleValues) are NOT synced: they're
+// kept per-device only until the user exports + clears them, and pulling them back down from
+// Drive would resurrect cleared data. Any copy already in the Drive file is dropped the next
+// time Style is synced.
+const SETTINGS_SYNC_KEYS = SAISettings.SYNC_KEYS.settings;
+const STYLE_SYNC_KEYS = SAISettings.SYNC_KEYS.style;
 
 function pickKeys(obj, keys) {
     const out = {};
@@ -112,7 +107,7 @@ const IDB_STORE      = 'stats';
 const IDB_CHAR_INDEX = 'by_character';
 const IDB_EXPORT_BUCKET = '_default';   // synthetic conversation bucket for the nested wire format
 const STATS_MIGRATION_FLAG = 'statsMigratedToIDB';
-const IDB_WRITE_CHUNK = 1000;           // bulk-write batch size — keeps iOS/WebKit transactions small
+const IDB_WRITE_CHUNK = 1000;           // merge batch size — keeps iOS/WebKit transactions small
 const STATS_OPEN_TIMEOUT_MS = 8000;     // a healthy indexedDB.open resolves in ms; on Orion a
                                         // post-suspend open can hang forever with NO event firing
 const STATS_MIGRATION_TIMEOUT_MS = 120000; // one-time first-run migration of the legacy blob can be
@@ -259,28 +254,6 @@ function idbGetCharacter(db, characterId) {
     });
 }
 
-// Synchronous put-loop in ONE transaction (avoids async-in-txn auto-commit).
-// Bulk upsert in CHUNKED transactions. iOS/WebKit chokes — and the whole sync APPEARS
-// FROZEN — on a single transaction holding tens of thousands of synchronous put()s (e.g.
-// the one-time migration of the legacy ~11 MB blob). Each chunk is its own transaction
-// (synchronous put-loop inside, WebKit-safe), and awaiting between chunks yields the event
-// loop so the page, keepalive port and progress UI stay responsive.
-async function idbPutAll(db, records) {
-    if (!records.length) return 0;
-    for (let i = 0; i < records.length; i += IDB_WRITE_CHUNK) {
-        const batch = records.slice(i, i + IDB_WRITE_CHUNK);
-        await new Promise((resolve, reject) => {
-            const tx    = db.transaction(IDB_STORE, 'readwrite');
-            const store = tx.objectStore(IDB_STORE);
-            for (const r of batch) store.put(r);
-            tx.oncomplete = () => resolve();
-            tx.onerror    = () => reject(tx.error);
-            tx.onabort    = () => reject(tx.error || new Error('idbPutAll batch aborted'));
-        });
-    }
-    return records.length;
-}
-
 // Merge for a LIVE single-message write. The incoming record reflects a fresh
 // observation and is authoritative field-by-field — EXCEPT we never let a non-arrow
 // model overwrite an existing "request → response" arrow model (the one field a stale
@@ -364,10 +337,14 @@ function recordsEqual(a, b) {
 // Skipping unchanged records is essential on the first sync after migration: the remote
 // is ~identical to what migration just imported, so this writes near-zero records instead
 // of rewriting tens of thousands (which froze iOS/WebKit).
-async function idbBulkMergeNested(db, nested) {
+async function idbBulkMergeNested(db, nested, ctx) {
     if (!nested || typeof nested !== 'object') return 0;
-    const existing = await idbGetAllMap(db);
-    const touched = {};
+    // Flatten the nested wire format (characterId -> conversationId -> messageId -> leaf), then
+    // merge in bounded batches. Each batch re-reads and merges INSIDE its own write transaction
+    // (idbMergeBatch), so a live write that lands between batches is merged with, never
+    // overwritten by, an older snapshot. Between batches we stop if statsOp's watchdog gave up
+    // on this op (ctx.cancelled), so an abandoned merge can't keep writing behind later ops.
+    const records = [];
     for (const characterId of Object.keys(nested)) {
         const convs = nested[characterId];
         if (!convs || typeof convs !== 'object') continue;
@@ -377,19 +354,16 @@ async function idbBulkMergeNested(db, nested) {
             for (const messageId of Object.keys(msgs)) {
                 const leaf = msgs[messageId];
                 if (!statLeafHasData(leaf)) continue;
-                const incoming = recordFromLeaf(messageId, characterId, leaf);
-                const prev = touched[messageId] || existing[messageId];
-                touched[messageId] = prev ? mergeRecords(prev, incoming) : incoming;
+                records.push(recordFromLeaf(messageId, characterId, leaf));
             }
         }
     }
-    const toWrite = [];
-    for (const id of Object.keys(touched)) {
-        const cur = existing[id];
-        if (!cur || !recordsEqual(cur, touched[id])) toWrite.push(touched[id]);
+    let written = 0;
+    for (let i = 0; i < records.length; i += IDB_WRITE_CHUNK) {
+        if (ctx && ctx.cancelled) throw new Error('stats merge cancelled (timed out)');
+        written += await idbMergeBatch(db, records.slice(i, i + IDB_WRITE_CHUNK));
     }
-    await idbPutAll(db, toWrite);
-    return toWrite.length;
+    return written;
 }
 
 // Assemble the nested wire format from the store, pruning empty leaves and writing
@@ -431,26 +405,104 @@ async function idbPrune(db) {
     return deadKeys.length;
 }
 
+// ---- Batch ops for the foreground-driven (MV2 / Orion) Drive sync ----
+// The content script drives that sync and calls these one small batch at a time, so no single
+// background message holds the whole store or the whole Drive file in memory, and a background
+// page killed between batches loses nothing: each call is its own short transaction and is safe
+// to repeat (merges are idempotent).
+
+// Merge a batch of flat records with the SAME prev-biased rule as idbBulkMergeNested
+// (mergeRecords), writing only records that are new or changed. One readwrite transaction;
+// each get's onsuccess issues its put synchronously, so the transaction never auto-commits
+// between them (WebKit-safe). Requests in one transaction run in order, so a messageId that
+// appears twice in the batch merges against the first copy's write.
+function idbMergeBatch(db, records) {
+    return new Promise((resolve, reject) => {
+        let written = 0;
+        // Fold copies of the same message first (in input order). All get() requests are
+        // queued before any onsuccess runs, so two gets for one key would both see the
+        // original row and the second put would drop what the first merged in.
+        const folded = new Map();
+        for (const raw of records) {
+            if (!raw || typeof raw.messageId !== 'string' || !raw.messageId) continue;
+            if (!statLeafHasData(raw)) continue;
+            const rec = recordFromLeaf(raw.messageId, typeof raw.characterId === 'string' ? raw.characterId : null, raw);
+            const seen = folded.get(rec.messageId);
+            folded.set(rec.messageId, seen ? mergeRecords(seen, rec) : rec);
+        }
+        const tx    = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        for (const incoming of folded.values()) {
+            const getReq = store.get(incoming.messageId);
+            getReq.onsuccess = () => {
+                const prev = getReq.result;
+                const next = prev ? mergeRecords(prev, incoming) : incoming;
+                if (!prev || !recordsEqual(prev, next)) { store.put(next); written++; }
+            };
+        }
+        tx.oncomplete = () => resolve(written);
+        tx.onerror    = () => reject(tx.error);
+        tx.onabort    = () => reject(tx.error || new Error('idbMergeBatch aborted'));
+    });
+}
+
+// One page of records in messageId order, strictly after `after` (null = from the start).
+function idbExportPage(db, after, limit) {
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        tx.onabort = () => reject(tx.error || new Error('idbExportPage aborted'));
+        tx.onerror = () => reject(tx.error);
+        const range = (after === null || after === undefined) ? null : IDBKeyRange.lowerBound(after, true);
+        const req = tx.objectStore(IDB_STORE).getAll(range, limit);
+        req.onsuccess = () => {
+            const rows = req.result || [];
+            resolve({
+                records: rows.filter(statLeafHasData),
+                last: rows.length ? rows[rows.length - 1].messageId : null,
+                done: rows.length < limit
+            });
+        };
+        req.onerror = () => reject(req.error);
+    });
+}
+
 // ---- One-time migration: storage.local JSON blob -> IndexedDB ----
 // Idempotent and gated by a flag. Every stats handler (and the Drive sync stats
 // branch) awaits this before touching the store, so the DB is always populated
 // before first access. The legacy blob under STATS_KEY is intentionally RETAINED
 // one release as a safety net (a later release removes it).
 let _statsMigrationPromise = null;
+let _statsMigrationRunning = false;   // a legacy-blob bulk merge is running: health reports busy
 function ensureStatsMigrated() {
     if (_statsMigrationPromise) return _statsMigrationPromise;
+    // Set when the attempt is abandoned (timeout), so a late-running merge stops writing
+    // batches and can't go on to delete the blob or mark itself complete.
+    const ctx = { cancelled: false };
     _statsMigrationPromise = withStatsTimeout((async () => {
-        const flag = await storageAPI.storage.local.get(STATS_MIGRATION_FLAG);
-        if (flag[STATS_MIGRATION_FLAG]) return;
+        // The legacy JSON blob (messageGenerationStats) is merged into the store whenever it is
+        // present, even if the "migrated" flag is already set: the flag is not proof that THIS
+        // blob was imported (older builds set it when the blob was missing or unreadable, and a
+        // rollback to a pre-IDB build writes new stats into the blob). The merge never loses
+        // data and is idempotent, and the blob is removed only after it fully succeeded — so a
+        // multi-MB value stops weighing on every storage.local read (a real cost on Orion/iOS).
         const t0 = Date.now();
-        const stored = await storageAPI.storage.local.get(STATS_KEY);
+        const stored = await storageAPI.storage.local.get([STATS_KEY, STATS_MIGRATION_FLAG]);
         const raw = stored[STATS_KEY];
-        let blob = {};
-        if (raw) {
-            try { blob = JSON.parse(raw); } catch (e) { blob = {}; }
+        if (!raw) {
+            if (!stored[STATS_MIGRATION_FLAG]) await storageAPI.storage.local.set({ [STATS_MIGRATION_FLAG]: true });
+            return;
+        }
+        let blob;
+        try { blob = JSON.parse(raw); } catch (e) { blob = null; }
+        if (!blob || typeof blob !== 'object') {
+            // Unreadable: nothing can import it, but don't destroy it either.
+            console.warn('[Stats IDB] legacy stats blob is not valid JSON — left in place');
+            if (!stored[STATS_MIGRATION_FLAG]) await storageAPI.storage.local.set({ [STATS_MIGRATION_FLAG]: true });
+            return;
         }
         const botCount = Object.keys(blob).length;
         if (botCount) {
+            _statsMigrationRunning = true;   // only the long bulk merge, not the quick flag check
             const db = await getLiveStatsDB();
             // The legacy-blob migration is a long, message-silent bulk merge — the same suspendable
             // window as the Drive merge — but it runs at startup with no sync tabId. Resolve a (prefer
@@ -459,26 +511,27 @@ function ensureStatsMigrated() {
             // is the only backstop. Covers first-run / first-upgrade-from-pre-IDB on Orion.
             let _migTab = null;
             try {
-                const tabs = await storageAPI.tabs.query({ url: '*://spicychat.ai/*' });
+                const tabs = await SAIExt.spicyTabs();
                 const live = (tabs || []).find(t => t.active) || (tabs || [])[0];
                 _migTab = live ? live.id : null;
             } catch (_) {}
-            const n = await runWithMergeHeartbeat(_migTab, () => idbBulkMergeNested(db, blob));
-            console.log(`[Stats IDB] migrated ${n} message records from ${botCount} bots in ${Date.now() - t0} ms`);
-        } else {
-            console.log('[Stats IDB] migration: no legacy blob to import');
+            const n = await runWithMergeHeartbeat(_migTab, () => idbBulkMergeNested(db, blob, ctx));
+            console.log(`[Stats IDB] merged ${n} message records from ${botCount} bots (legacy blob) in ${Date.now() - t0} ms`);
         }
+        if (ctx.cancelled) throw new Error('stats migration cancelled (timed out)');
         await storageAPI.storage.local.set({ [STATS_MIGRATION_FLAG]: true });
+        await storageAPI.storage.local.remove(STATS_KEY);
     })(), STATS_MIGRATION_TIMEOUT_MS, 'migrate').catch(err => {
         // Reset the gate so a later access rebuilds migration on a fresh connection. The
         // withStatsTimeout above is what makes this reset reliable: a HUNG migration (a zombie
         // txn mid-putAll after an OS suspend) now REJECTS at the cap instead of leaving this
         // promise pending forever — which would otherwise wedge every later stats op at the
         // per-op cap (the same hang, re-skinned). A slow-but-progressing migration is unaffected.
+        ctx.cancelled = true;
         _statsMigrationPromise = null;
         console.warn('[Stats IDB] migration failed:', err && err.message);
         throw err;
-    });
+    }).finally(() => { _statsMigrationRunning = false; });
     return _statsMigrationPromise;
 }
 
@@ -576,7 +629,14 @@ function statsOp(fn) {
     // (the "Merging data…" hang — the merge op queues behind a dead op and never even starts, so no
     // probe/op-timeout log ever appears). Migration is the ONE thing run outside this race — see
     // below — because it has its own (longer) cap and capping it twice would re-introduce the wedge.
+    // Fail fast while the database is known dead (see markStatsDbDead): each attempt would
+    // otherwise spend ~37 s in getLiveStatsDB, and with every op serialized the backlog of saves,
+    // display reads and sync steps grows faster than it drains.
+    if (statsDbKnownDead()) return Promise.reject(new Error(STATS_DB_DEAD_ERROR));
     const run = _statsOpQueue.catch(() => {}).then(async () => {
+        if (statsDbKnownDead()) throw new Error(STATS_DB_DEAD_ERROR);   // queued before it died
+        _statsOpsActive++;
+        try {
         // Run migration to completion BEFORE starting the per-op clock. A legitimate one-time
         // first-run migration of a large legacy blob can exceed STATS_OP_TIMEOUT_MS, and it is
         // already time-boxed by its own generous cap inside ensureStatsMigrated(). Boxing it here
@@ -584,15 +644,28 @@ function statsOp(fn) {
         // every later op. (ensureStatsMigrated() can no longer hang, so awaiting it here is safe.)
         // Past migration, time-box open+probe+fn — the real never-settle hang targets.
         await ensureStatsMigrated();
-        return withStatsTimeout((async () => {
-            const db = await getLiveStatsDB();
+        const ctx = { cancelled: false };
+        return await withStatsTimeout((async () => {
+            let db;
             try {
-                return await fn(db);
+                db = await getLiveStatsDB();
+            } catch (err) {
+                // Every open + probe retry failed: this page's connection to WebKit's storage
+                // process is gone, and reopening inside the same page doesn't bring it back.
+                markStatsDbDead('connection check: ' + (err && err.message));
+                throw new Error(STATS_DB_DEAD_ERROR);
+            }
+            markStatsDbLive();
+            try {
+                return await fn(db, ctx);
             } catch (err) {
                 try { db.close(); } catch (_) {}
                 throw err;
             }
-        })(), STATS_OP_TIMEOUT_MS, 'op');
+        })(), STATS_OP_TIMEOUT_MS, 'op').catch(err => { ctx.cancelled = true; throw err; });
+        } finally {
+            _statsOpsActive--;
+        }
     }).catch(err => {
         // Any failure/timeout: drop the cached connection so the next op reopens a fresh one
         // instead of reusing a (possibly dead) handle, and so the queue is never left chained to a
@@ -605,6 +678,236 @@ function statsOp(fn) {
     _statsOpQueue = run.catch(() => {});
     return run;
 }
+
+// ---- Dead stats database: detection and self-heal (Orion / iOS WebKit) ----
+//
+// On Orion the MV2 background page can survive an OS suspend while its connection to WebKit's
+// IndexedDB storage process does not. The page keeps answering messages (so the keepalive ping
+// says "alive"), but every open + probe hangs, and reopening inside the same page never recovers —
+// only a fresh page does. Seen in the field as: pings answered, every SAI_STATS_* call timing out,
+// saves piling up in the content script's holding list until the user force-quits Orion.
+//
+// So: once getLiveStatsDB gives up, mark the database dead (ops fail fast instead of each spending
+// ~37 s), and reload this background page — rate-limited, and never while a Drive sync or a
+// sign-in is running. After the reload the content script delivers its held saves.
+
+const BG_BOOT_ID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+const BG_BOOTED_AT = Date.now();
+const STATS_DB_DEAD_ERROR = 'stats database unavailable';
+const STATS_DEAD_HOLD_MS = 20000;            // fail-fast window; after it, the next op tries again
+const STATS_HEALTH_TIMEOUT_MS = 45000;       // backstop only: getLiveStatsDB's own retry budget is ~37 s
+const SELF_RELOAD_LOG_KEY = 'bgSelfReloads'; // [{ at, reason, from }] — kept for an hour
+const SELF_RELOAD_MIN_GAP_MS = 3 * 60 * 1000;
+const SELF_RELOAD_MAX_PER_HOUR = 3;
+const SELF_RELOAD_STORAGE_TIMEOUT_MS = 3000;
+
+let _statsDeadUntil = 0;
+let _statsDeadReason = null;
+let _statsOpsActive = 0;          // stats ops currently running (not just queued)
+let _selfReloadScheduled = false;   // a reload was admitted; its final check runs in 300 ms
+let _selfReloadCommitted = false;   // location.reload() was called: refuse new syncs / sign-ins
+let _authStartedAt = 0;             // set synchronously when a tab sign-in starts (before any await)
+// Reloads this page logged but called off: they never happened, so they don't count toward the
+// rate limit. Kept in memory until removed from storage (retried while storage is failing).
+const _cancelledReloadAts = new Set();
+let _interactiveAuthActive = 0;     // interactive sign-ins in flight (launchWebAuthFlow or tab flow)
+const SELF_RELOAD_GRACE_MS = 15000; // a reload that didn't happen by then was ignored by the browser
+let _lastSelfReloadBlock = null;
+let _keepalivePorts = 0;          // open 'sai-sync-keepalive' ports = a sync in progress
+
+function statsDbKnownDead() { return Date.now() < _statsDeadUntil; }
+
+function markStatsDbLive() {
+    _statsDeadUntil = 0;
+    _statsDeadReason = null;
+}
+
+// Returns requestSelfReload's outcome, so callers can tell the content script what happens next.
+function markStatsDbDead(reason) {
+    _statsDeadUntil = Date.now() + STATS_DEAD_HOLD_MS;
+    _statsDeadReason = reason;
+    _statsDbPromise = null;
+    console.warn('[Stats IDB] database not responding (' + reason + ') — failing fast for ' + (STATS_DEAD_HOLD_MS / 1000) + ' s');
+    return requestSelfReload('stats database dead: ' + reason);
+}
+
+function canSelfReloadPage() {
+    // MV2 background page only. An MV3 service worker has no `document` (Chrome restarts it itself).
+    return typeof document !== 'undefined' && typeof location !== 'undefined' && typeof location.reload === 'function';
+}
+
+// Why a reload must not happen right now, or null if it may.
+// final: the last check right before location.reload() (see requestSelfReload).
+async function selfReloadBlocker(force, final = false) {
+    if (!canSelfReloadPage()) return 'not a background page';
+    if (_selfReloadScheduled && !final) return null;   // already on its way; callers just report it
+    if (syncInProgress || _keepalivePorts > 0) return 'Drive sync running';
+    if (_authClaims.size) return 'Drive sign-in finishing';
+    if (_interactiveAuthActive > 0 || _authWaiter || Date.now() - _authStartedAt < 10000) return 'Drive sign-in in progress';
+    const got = await withStatsTimeout(storageAPI.storage.local.get([SYNC_LEASE_KEY, PENDING_AUTH_KEY, SELF_RELOAD_LOG_KEY]),
+        SELF_RELOAD_STORAGE_TIMEOUT_MS, 'reload check');
+    const now = Date.now();
+    const lease = got[SYNC_LEASE_KEY];
+    if (lease && lease.until > now) return 'Drive sync running';
+    const pending = got[PENDING_AUTH_KEY];
+    if (pending && now - (pending.startedAt || 0) < PENDING_AUTH_MAX_AGE_MS) return 'Drive sign-in in progress';
+    if (force) return null;
+    const recent = (Array.isArray(got[SELF_RELOAD_LOG_KEY]) ? got[SELF_RELOAD_LOG_KEY] : [])
+        .filter(r => r && now - r.at < 60 * 60 * 1000)
+        .filter(r => !(r.from === BG_BOOT_ID && _cancelledReloadAts.has(r.at)));   // called off: never happened
+    if (_cancelledReloadAts.size) forgetSelfReloadEntry();   // retry a cleanup that failed earlier
+    if (recent.length >= SELF_RELOAD_MAX_PER_HOUR) return 'reload limit reached (' + SELF_RELOAD_MAX_PER_HOUR + ' an hour)';
+    if (recent.some(r => now - r.at < SELF_RELOAD_MIN_GAP_MS)) return 'reloaded less than ' + (SELF_RELOAD_MIN_GAP_MS / 60000) + ' min ago';
+    return null;
+}
+
+// Always resolves: { reloading: true } or { reloading: false, blocked: '<why>' }.
+// force (Debug Mode button) skips the rate limit, never the sync / sign-in guards.
+async function requestSelfReload(reason, force = false) {
+    if (_selfReloadScheduled) return { reloading: true };
+    let blocked;
+    try { blocked = await selfReloadBlocker(force); }
+    catch (e) { blocked = 'storage not responding: ' + (e && e.message); }
+    if (_selfReloadScheduled) return { reloading: true };
+    if (blocked) {
+        if (blocked !== _lastSelfReloadBlock) console.warn('[Stats IDB] not reloading the background page:', blocked);
+        _lastSelfReloadBlock = blocked;
+        return { reloading: false, blocked };
+    }
+    _selfReloadScheduled = true;
+    _lastSelfReloadBlock = null;
+    console.warn('[Stats IDB] reloading the background page to get a fresh database connection (' + reason + ')');
+    let loggedAt = 0;
+    try {
+        await updateSelfReloadLog(async () => {
+            const got = await withStatsTimeout(storageAPI.storage.local.get(SELF_RELOAD_LOG_KEY), SELF_RELOAD_STORAGE_TIMEOUT_MS, 'reload log');
+            const now = Date.now();
+            const covered = new Set(_cancelledReloadAts);
+            const log = (Array.isArray(got[SELF_RELOAD_LOG_KEY]) ? got[SELF_RELOAD_LOG_KEY] : [])
+                .filter(r => r && now - r.at < 60 * 60 * 1000)
+                .filter(r => !(r.from === BG_BOOT_ID && covered.has(r.at)));   // drop called-off ones while here
+            log.push({ at: now, reason: String(reason).slice(0, 200), from: BG_BOOT_ID });
+            loggedAt = now;   // before the write: a late-acknowledged write still lands, and a
+                              // called-off reload must be able to find and remove it
+            await withStatsTimeout(storageAPI.storage.local.set({ [SELF_RELOAD_LOG_KEY]: log }), SELF_RELOAD_STORAGE_TIMEOUT_MS, 'reload log');
+            for (const at of covered) _cancelledReloadAts.delete(at);   // only what this write removed
+        });
+    } catch (e) {
+        // The log is what enforces the rate limit on the NEXT page: without it, a database that
+        // is still dead after the reload could reload again and again. Automatic reloads need it.
+        if (!force) {
+            _selfReloadScheduled = false;
+            // The write may still land after its deadline: make sure that row won't count.
+            if (loggedAt) forgetSelfReloadEntry(loggedAt);
+            const blockedLog = 'could not record the reload (' + (e && e.message) + ')';
+            console.warn('[Stats IDB] not reloading the background page:', blockedLog);
+            return { reloading: false, blocked: blockedLog };
+        }
+    }
+    // Let the reply that announces the reload reach the content script first. Then check again
+    // INSIDE the sync-lease lock, because a sync or sign-in may have started in the meantime;
+    // the lock keeps a lease from being taken between that check and the reload, and once the
+    // reload is committed new syncs and sign-ins are refused until the fresh page is up.
+    setTimeout(() => {
+        withLeaseLock(async () => {
+            let blocked;
+            try { blocked = await selfReloadBlocker(true, true); }
+            catch (e) { blocked = 'storage not responding: ' + (e && e.message); }
+            // Re-check the in-memory guards synchronously AFTER the storage read above: a sign-in
+            // or sync may have started while it was outstanding. Nothing can interleave from here
+            // to location.reload().
+            if (!blocked) {
+                if (syncInProgress || _keepalivePorts > 0) blocked = 'Drive sync running';
+                else if (_authClaims.size || _interactiveAuthActive > 0 || _authWaiter || Date.now() - _authStartedAt < 10000) blocked = 'Drive sign-in in progress';
+            }
+            if (blocked) {
+                _selfReloadScheduled = false;
+                console.warn('[Stats IDB] background page reload called off:', blocked);
+                if (loggedAt) forgetSelfReloadEntry(loggedAt);   // a reload that didn't happen doesn't count
+                return;
+            }
+            _selfReloadCommitted = true;
+            closeStatsDB();
+            try { location.reload(); } catch (e) {
+                _selfReloadCommitted = false;
+                _selfReloadScheduled = false;
+                console.warn('[Stats IDB] background page reload failed:', e && e.message);
+                return;
+            }
+            // If this page is still running after the grace period, the browser ignored the
+            // reload (possible on Orion). Undo the commitment so Drive sync and sign-in work again;
+            // the log entry stays, so the rate limit keeps it from being retried in a loop.
+            setTimeout(() => {
+                if (!_selfReloadCommitted) return;
+                _selfReloadCommitted = false;
+                _selfReloadScheduled = false;
+                _lastSelfReloadBlock = 'the browser ignored the reload';
+                console.warn('[Stats IDB] the browser did not reload the background page — continuing without it');
+            }, SELF_RELOAD_GRACE_MS);
+        }).catch(() => { _selfReloadScheduled = false; });
+    }, 300);
+    return { reloading: true };
+}
+
+// Every read-modify-write of the reload log runs one at a time, so an append and a cleanup
+// can't each rewrite the log from the same stale copy and undo each other.
+let _selfReloadLogChain = Promise.resolve();
+function updateSelfReloadLog(fn) {
+    const run = _selfReloadLogChain.then(fn, fn);
+    _selfReloadLogChain = run.catch(() => {});
+    return run;
+}
+
+// Removes reloads this page logged but called off (_cancelledReloadAts) from the stored log.
+function forgetSelfReloadEntry(at) {
+    if (at) _cancelledReloadAts.add(at);
+    if (!_cancelledReloadAts.size) return;
+    updateSelfReloadLog(async () => {
+        if (!_cancelledReloadAts.size) return;
+        const covered = new Set(_cancelledReloadAts);
+        const got = await withStatsTimeout(storageAPI.storage.local.get(SELF_RELOAD_LOG_KEY), SELF_RELOAD_STORAGE_TIMEOUT_MS, 'reload log');
+        const log = Array.isArray(got[SELF_RELOAD_LOG_KEY]) ? got[SELF_RELOAD_LOG_KEY] : [];
+        const kept = log.filter(r => !(r && r.from === BG_BOOT_ID && covered.has(r.at)));
+        if (kept.length !== log.length) {
+            await withStatsTimeout(storageAPI.storage.local.set({ [SELF_RELOAD_LOG_KEY]: kept }), SELF_RELOAD_STORAGE_TIMEOUT_MS, 'reload log');
+        }
+        // Clear a marker only once its row is gone. A row whose write timed out may still land
+        // later, so a marker with no row yet is kept (it still keeps the row out of the rate
+        // limit) until it is older than the hour the rate limit looks at.
+        const removed = new Set(log.filter(r => r && r.from === BG_BOOT_ID && covered.has(r.at)).map(r => r.at));
+        const now = Date.now();
+        for (const a of covered) if (removed.has(a) || now - a > 60 * 60 * 1000) _cancelledReloadAts.delete(a);
+    }).catch(() => {});
+}
+
+// Answer for SAI_STATS_HEALTH: { db: 'ok' | 'busy' | 'dead', reloading?, blocked?, error? }.
+// 'busy' = a stats op is running right now; it will find out itself (and a probe would only wait
+// behind its transaction and could misreport a long merge as a dead database).
+async function checkStatsDbHealth() {
+    if (statsDbKnownDead()) return { db: 'dead', error: _statsDeadReason, ...(await requestSelfReload('health check: ' + _statsDeadReason)) };
+    if (_statsOpsActive > 0 || _statsMigrationRunning) return { db: 'busy' };
+    // The same bounded open + probe + reopen sequence a stats op uses (~37 s at worst), so a
+    // connection that recovers on a retry is never declared dead by a shorter health clock.
+    let db;
+    try {
+        db = await withStatsTimeout(getLiveStatsDB(), STATS_HEALTH_TIMEOUT_MS, 'health');
+    } catch (e) {
+        if (_statsOpsActive > 0 || _statsMigrationRunning) return { db: 'busy' };
+        const msg = e && e.message;
+        // Only the backstop fired (should not happen): don't call a reload on a guess.
+        if (/stats op timed out: health/.test(msg || '')) return { db: 'unknown', error: msg };
+        return { db: 'dead', error: msg, ...(await markStatsDbDead('health check: ' + msg)) };
+    }
+    markStatsDbLive();
+    return { db: 'ok' };
+}
+
+// Say in this page's console when it was started by a self-reload, for whoever reads the logs.
+storageAPI.storage.local.get(SELF_RELOAD_LOG_KEY).then(got => {
+    const log = got && got[SELF_RELOAD_LOG_KEY];
+    const last = Array.isArray(log) && log[log.length - 1];
+    if (last && Date.now() - last.at < 60000) console.log('[Stats IDB] background page restarted itself (' + last.reason + '); boot', BG_BOOT_ID);
+}).catch(() => {});
 
 // ---- OAuth token management ----
 //
@@ -636,7 +939,7 @@ async function computeCodeChallenge(verifier) {
 // Build the Google authorization URL for the code flow. access_type=offline +
 // prompt=consent guarantee Google returns a refresh_token (it otherwise omits it
 // on repeat authorizations for a client the user has already approved).
-function buildAuthUrl(redirectURL, codeChallenge) {
+function buildAuthUrl(redirectURL, codeChallenge, state) {
     const params = new URLSearchParams({
         client_id:             DRIVE_CLIENT_ID,
         response_type:         'code',
@@ -650,6 +953,7 @@ function buildAuthUrl(redirectURL, codeChallenge) {
         // flow to a dead/wrong session (previously only clearing cookies fixed it).
         prompt:                'select_account consent',
     });
+    if (state) params.set('state', state);
     return `https://accounts.google.com/o/oauth2/auth?${params}`;
 }
 
@@ -666,10 +970,19 @@ async function storeTokenResponse(data) {
     return data.access_token;
 }
 
+const BROKER_TIMEOUT_MS = 20000;
+function timeoutSignal(ms) {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+    const c = new AbortController();
+    setTimeout(() => c.abort(), ms);
+    return c.signal;
+}
+
 // Exchange an authorization code for tokens via the broker (which adds the secret).
 async function brokerExchange(code, codeVerifier, redirectUri) {
     const res = await fetch(`${TOKEN_BROKER_URL}/exchange`, {
         method: 'POST',
+        signal: timeoutSignal(BROKER_TIMEOUT_MS),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, code_verifier: codeVerifier, redirect_uri: redirectUri }),
     });
@@ -686,88 +999,191 @@ async function brokerExchange(code, codeVerifier, redirectUri) {
 async function brokerRefresh(refreshToken) {
     const res = await fetch(`${TOKEN_BROKER_URL}/refresh`, {
         method: 'POST',
+        signal: timeoutSignal(BROKER_TIMEOUT_MS),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: refreshToken }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.access_token) {
         const err = new Error(`Token refresh failed: ${data.error || ('HTTP ' + res.status)}`);
-        err.invalidGrant = data.error === 'invalid_grant' || res.status === 400 || res.status === 401;
+        // Only Google's explicit invalid_grant means the refresh token is dead. Anything else (broker
+        // misconfiguration, 5xx, rate limiting, invalid_client) is not the user's sign-in failing,
+        // and deleting a good refresh token for it would force a needless re-consent.
+        err.invalidGrant = data.error === 'invalid_grant';
         throw err;
     }
     return data;
 }
 
 // Tab-based code flow — fallback for browsers where launchWebAuthFlow doesn't work (e.g. Orion iOS).
-// Opens Google sign-in in a tab, watches for the redirect, extracts ?code= and exchanges it via the broker.
-async function getAccessTokenTabFlow() {
-    const redirectURL  = PKCE_RELAY_URL;
-    const codeVerifier = generateCodeVerifier();
-    const codeChallenge = await computeCodeChallenge(codeVerifier);
-    const authUrl = buildAuthUrl(redirectURL, codeChallenge);
+// Opens Google sign-in in a tab and waits for the redirect to the relay URL, then exchanges ?code=.
+//
+// The sign-in can take minutes (typing a password, 2FA), and on Orion the background page is often
+// suspended or killed meanwhile — which used to lose the PKCE verifier and the tab listener, so the
+// redirect landed on a page nobody was watching and sign-in could never finish. The pending sign-in
+// (verifier, auth tab, start time) is therefore persisted in storage.local, and the tab listener is
+// registered at top level (onAuthTabUpdated below), so a restarted background still completes it.
+// Callers waiting in THIS page instance get their promise resolved; if the page was restarted, the
+// tokens are simply stored and the SpicyChat tabs are told (SAI_DRIVE_SIGNED_IN) so the user can retry.
+const PENDING_AUTH_KEY = 'drivePendingAuth';
+const PENDING_AUTH_MAX_AGE_MS = 30 * 60 * 1000;
+let _authWaiter = null;            // { resolve, reject } for a sign-in started by this page instance
+const _authClaims = new Set();   // OAuth attempts whose redirect is being completed
 
-    return new Promise((resolve, reject) => {
-        let authTabId;
+function settleAuthWaiter(err, token) {
+    const w = _authWaiter;
+    _authWaiter = null;
+    if (!w) return false;
+    if (err) w.reject(err); else w.resolve(token);
+    return true;
+}
 
-        const cleanup = () => {
-            storageAPI.tabs.onUpdated.removeListener(onUpdated);
-            storageAPI.tabs.onRemoved.removeListener(onRemoved);
-        };
+// The pending attempt is saved BEFORE Google opens and kept until the tokens are stored, so
+// a background restart at any point leaves enough behind to finish (see resumePendingAuth)
+// or to fail cleanly. The OAuth `state` ties a redirect to its attempt even if the tab id
+// wasn't recorded yet.
+async function onAuthTabUpdated(tabId, changeInfo, tab) {
+    const url = (tab && tab.url) || changeInfo.url || '';
+    if (!url.startsWith(PKCE_RELAY_URL)) return;
+    let urlObj;
+    try { urlObj = new URL(url); } catch (_) { return; }
+    const pending = (await storageAPI.storage.local.get(PENDING_AUTH_KEY))[PENDING_AUTH_KEY];
+    if (!pending || Date.now() - pending.startedAt > PENDING_AUTH_MAX_AGE_MS) return;
+    const state = urlObj.searchParams.get('state');
+    if (state ? state !== pending.state : pending.tabId !== tabId) return;
+    // Claimed per attempt, with no await between this check and the add: the onUpdated
+    // event and the tabs.get() re-check can both reach here, and a Google code can only be
+    // exchanged once. A stale tab from an older attempt fails the state check above and so
+    // can't block the current one.
+    const claim = pending.state || ('tab:' + tabId);
+    if (_authClaims.has(claim)) return;
+    _authClaims.add(claim);
+    try {
+        await completeAuthRedirect(tabId, urlObj, pending);
+    } finally {
+        _authClaims.delete(claim);
+    }
+}
 
-        const onUpdated = async (tabId, changeInfo, tab) => {
-            if (tabId !== authTabId) return;
-            const url = tab.url || '';
-            console.log('[Sync] tabFlow onUpdated — status:', changeInfo.status || '(none)', '| url starts with relay?', url.startsWith(redirectURL));
-            if (!url.startsWith(redirectURL)) return;
-            console.log('[Sync] tabFlow: redirect URL matched — extracting code');
-            cleanup();
+async function completeAuthRedirect(tabId, urlObj, pending) {
+    try {
+        const code  = urlObj.searchParams.get('code');
+        const error = urlObj.searchParams.get('error');
+        if (error || !code) {
+            console.warn('[Sync] tabFlow: no code in redirect —', error || 'missing code');
+            await storageAPI.storage.local.remove(PENDING_AUTH_KEY);
             storageAPI.tabs.remove(tabId).catch(() => {});
-            const urlObj = new URL(url);
-            const code   = urlObj.searchParams.get('code');
-            const error  = urlObj.searchParams.get('error');
-            if (error) {
-                console.warn('[Sync] tabFlow: Google returned error:', error);
-                reject(new Error('Google sign-in was cancelled or failed.'));
-                return;
-            }
-            if (!code) {
-                console.warn('[Sync] tabFlow: redirect matched but no code in query. Query keys:', [...urlObj.searchParams.keys()]);
-                reject(new Error('Google sign-in was cancelled or failed.'));
-                return;
-            }
-            try {
-                console.log('[Sync] tabFlow: code obtained — exchanging via broker');
-                const data  = await brokerExchange(code, codeVerifier, redirectURL);
-                const token = await storeTokenResponse(data);
-                console.log('[Sync] tabFlow: tokens stored', data.refresh_token ? '(got refresh token)' : '(NO refresh token!)');
-                resolve(token);
-            } catch (e) {
-                console.error('[Sync] tabFlow: code exchange failed:', e.message);
-                reject(e);
-            }
-        };
+            settleAuthWaiter(new Error('Google sign-in was cancelled or failed.'));
+            return;
+        }
+        if (pending.exchangeStartedAt) {
+            // An earlier background instance died mid-exchange. Google codes are single-use,
+            // so retrying is pointless: ask for a fresh sign-in instead of failing silently.
+            await storageAPI.storage.local.remove(PENDING_AUTH_KEY);
+            storageAPI.tabs.remove(tabId).catch(() => {});
+            const err = new Error('Google sign-in was interrupted — please sign in again.');
+            if (!settleAuthWaiter(err)) notifyAuthRequired();
+            return;
+        }
+        await storageAPI.storage.local.set({ [PENDING_AUTH_KEY]: { ...pending, tabId, exchangeStartedAt: Date.now() } });
+        console.log('[Sync] tabFlow: code obtained — exchanging via broker');
+        const data  = await brokerExchange(code, pending.verifier, PKCE_RELAY_URL);
+        const token = await storeTokenResponse(data);
+        await storageAPI.storage.local.remove(PENDING_AUTH_KEY);
+        storageAPI.tabs.remove(tabId).catch(() => {});
+        console.log('[Sync] tabFlow: tokens stored', data.refresh_token ? '(got refresh token)' : '(NO refresh token!)');
+        if (!settleAuthWaiter(null, token)) {
+            // Started by an earlier (since restarted) background instance: nobody is waiting here.
+            SAIExt.broadcastToSpicyTabs({ type: 'SAI_DRIVE_SIGNED_IN' });
+        }
+    } catch (e) {
+        console.error('[Sync] tabFlow: code exchange failed:', e.message);
+        await storageAPI.storage.local.remove(PENDING_AUTH_KEY).catch(() => {});
+        storageAPI.tabs.remove(tabId).catch(() => {});
+        settleAuthWaiter(e);
+    }
+}
 
-        const onRemoved = (tabId) => {
-            if (tabId !== authTabId) return;
-            console.log('[Sync] tabFlow: auth tab was closed by user before completing');
-            cleanup();
-            reject(new Error('Google sign-in was cancelled.'));
-        };
+// On background start: a sign-in whose redirect landed while this page was dead never fires
+// onUpdated again, so look at the auth tab once and finish (or fail) it now.
+async function resumePendingAuth() {
+    try {
+        const pending = (await storageAPI.storage.local.get(PENDING_AUTH_KEY))[PENDING_AUTH_KEY];
+        if (!pending) return;
+        if (Date.now() - pending.startedAt > PENDING_AUTH_MAX_AGE_MS) {
+            await storageAPI.storage.local.remove(PENDING_AUTH_KEY);
+            return;
+        }
+        let tab = typeof pending.tabId === 'number' ? await storageAPI.tabs.get(pending.tabId).catch(() => null) : null;
+        if (!tab && pending.state) {
+            // Killed before the tab id was saved: find the relay tab carrying this attempt's state.
+            const tabs = await storageAPI.tabs.query({}).catch(() => []);
+            tab = (tabs || []).find(t => {
+                if (!t.url || !t.url.startsWith(PKCE_RELAY_URL)) return false;
+                try { return new URL(t.url).searchParams.get('state') === pending.state; } catch (_) { return false; }
+            }) || null;
+        }
+        if (tab && tab.url && tab.url.startsWith(PKCE_RELAY_URL)) await onAuthTabUpdated(tab.id, {}, tab);
+    } catch (err) {
+        console.warn('[Sync] tabFlow: resume check failed:', err && err.message);
+    }
+}
 
-        storageAPI.tabs.onUpdated.addListener(onUpdated);
-        storageAPI.tabs.onRemoved.addListener(onRemoved);
+function onAuthTabRemoved(tabId) {
+    storageAPI.storage.local.get(PENDING_AUTH_KEY).then(got => {
+        const pending = got[PENDING_AUTH_KEY];
+        if (!pending || pending.tabId !== tabId) return;
+        console.log('[Sync] tabFlow: auth tab was closed before completing');
+        storageAPI.storage.local.remove(PENDING_AUTH_KEY).catch(() => {});
+        settleAuthWaiter(new Error('Google sign-in was cancelled.'));
+    }).catch(() => {});
+}
 
-        console.log('[Sync] tabFlow: opening Google sign-in tab — redirect URI:', redirectURL);
-        // Suspend-window guard: drop any cached IDB connection BEFORE the multi-second sign-in tab,
-        // during which Orion can OS-suspend the background page. With no live handle open across the
-        // suspend, nothing can come back a zombie — the merge afterwards opens a fresh connection on
-        // the awake page. This is the "reliable from the get-go" move: prevent the straddle that
-        // causes the post-resume zombie rather than only recovering from it.
-        try { closeStatsDB(); } catch (_) {}
-        storageAPI.tabs.create({ url: authUrl })
-            .then(tab => { authTabId = tab.id; console.log('[Sync] tabFlow: auth tab created, id:', tab.id); })
-            .catch(err => { console.error('[Sync] tabFlow: failed to create auth tab:', err.message); cleanup(); reject(err); });
-    });
+// Top level, so a background restarted mid-sign-in still hears the redirect.
+storageAPI.tabs.onUpdated.addListener(onAuthTabUpdated);
+storageAPI.tabs.onRemoved.addListener(onAuthTabRemoved);
+resumePendingAuth();
+
+async function getAccessTokenTabFlow() {
+    if (_selfReloadCommitted) throw new Error('The extension is restarting — try signing in again in a moment.');
+    _authStartedAt = Date.now();   // before the first await: the stats self-reload waits for us
+    const codeVerifier  = generateCodeVerifier();
+    const codeChallenge = await computeCodeChallenge(codeVerifier);
+    const state = generateCodeVerifier().slice(0, 32);
+    const authUrl = buildAuthUrl(PKCE_RELAY_URL, codeChallenge, state);
+    // A newer sign-in supersedes an older one still waiting in this page.
+    settleAuthWaiter(new Error('Google sign-in was restarted.'));
+
+    // Suspend-window guard: drop any cached IDB connection BEFORE the multi-second sign-in tab,
+    // during which Orion can OS-suspend the background page, so nothing comes back a zombie.
+    try { closeStatsDB(); } catch (_) {}
+
+    const waiter = new Promise((resolve, reject) => { _authWaiter = { resolve, reject }; });
+    // Saved before Google opens, so a redirect that beats tabs.create() still finds its verifier.
+    const attempt = { verifier: codeVerifier, state, tabId: null, startedAt: Date.now() };
+    await storageAPI.storage.local.set({ [PENDING_AUTH_KEY]: attempt });
+    console.log('[Sync] tabFlow: opening Google sign-in tab — redirect URI:', PKCE_RELAY_URL);
+    let tab;
+    try {
+        tab = await storageAPI.tabs.create({ url: authUrl });
+    } catch (err) {
+        console.error('[Sync] tabFlow: failed to create auth tab:', err.message);
+        await storageAPI.storage.local.remove(PENDING_AUTH_KEY).catch(() => {});
+        settleAuthWaiter(err);
+        return waiter;
+    }
+    console.log('[Sync] tabFlow: auth tab created, id:', tab.id);
+    // Record the tab id unless the redirect already completed (or replaced) this attempt.
+    const now = (await storageAPI.storage.local.get(PENDING_AUTH_KEY))[PENDING_AUTH_KEY];
+    if (now && now.state === state && now.tabId == null) {
+        await storageAPI.storage.local.set({ [PENDING_AUTH_KEY]: { ...now, tabId: tab.id } });
+    }
+    // The redirect may have arrived before the tab id was saved (very fast SSO): re-check.
+    try {
+        const cur = await storageAPI.tabs.get(tab.id);
+        if (cur && cur.url && cur.url.startsWith(PKCE_RELAY_URL)) onAuthTabUpdated(tab.id, {}, cur);
+    } catch (_) {}
+    return waiter;
 }
 
 async function getAccessToken(interactive) {
@@ -806,30 +1222,47 @@ async function getAccessToken(interactive) {
     }
 
     // 3) Interactive Authorization Code + PKCE sign-in (first run or after revocation).
-    const redirectURL   = storageAPI.identity.getRedirectURL();
-    const codeVerifier  = generateCodeVerifier();
-    const codeChallenge = await computeCodeChallenge(codeVerifier);
-
-    let responseURL;
+    //    Counted while in flight, so the stats self-reload (requestSelfReload) never interrupts it.
+    if (_selfReloadCommitted) throw new Error('The extension is restarting — try signing in again in a moment.');
+    _interactiveAuthActive++;
     try {
-        console.log('[Sync] getAccessToken: launching launchWebAuthFlow (code flow)');
-        responseURL = await storageAPI.identity.launchWebAuthFlow({
-            url: buildAuthUrl(redirectURL, codeChallenge),
-            interactive: true
-        });
-        console.log('[Sync] getAccessToken: launchWebAuthFlow returned a response URL');
-    } catch (err) {
-        console.log('[Sync] getAccessToken: launchWebAuthFlow threw:', err.message);
-        console.log('[Sync] getAccessToken: falling back to tab-based code flow');
-        return getAccessTokenTabFlow();
-    }
+        const identity = storageAPI.identity;
+        if (!identity || typeof identity.launchWebAuthFlow !== 'function' || typeof identity.getRedirectURL !== 'function') {
+            console.log('[Sync] getAccessToken: identity API unavailable — using the tab-based code flow');
+            return await getAccessTokenTabFlow();
+        }
+        let redirectURL;
+        try { redirectURL = identity.getRedirectURL(); }
+        catch (err) {
+            console.log('[Sync] getAccessToken: getRedirectURL threw — using the tab-based code flow:', err.message);
+            return await getAccessTokenTabFlow();
+        }
+        const codeVerifier  = generateCodeVerifier();
+        const codeChallenge = await computeCodeChallenge(codeVerifier);
 
-    const code = new URL(responseURL).searchParams.get('code');
-    if (!code) throw new Error('No authorization code in OAuth response.');
-    console.log('[Sync] getAccessToken: code obtained — exchanging via broker');
-    const data = await brokerExchange(code, codeVerifier, redirectURL);
-    console.log('[Sync] getAccessToken: tokens stored', data.refresh_token ? '(got refresh token)' : '(NO refresh token!)');
-    return await storeTokenResponse(data);
+        let responseURL;
+        try {
+            console.log('[Sync] getAccessToken: launching launchWebAuthFlow (code flow)');
+            responseURL = await storageAPI.identity.launchWebAuthFlow({
+                url: buildAuthUrl(redirectURL, codeChallenge),
+                interactive: true
+            });
+            console.log('[Sync] getAccessToken: launchWebAuthFlow returned a response URL');
+        } catch (err) {
+            console.log('[Sync] getAccessToken: launchWebAuthFlow threw:', err.message);
+            console.log('[Sync] getAccessToken: falling back to tab-based code flow');
+            return await getAccessTokenTabFlow();
+        }
+
+        const code = new URL(responseURL).searchParams.get('code');
+        if (!code) throw new Error('No authorization code in OAuth response.');
+        console.log('[Sync] getAccessToken: code obtained — exchanging via broker');
+        const data = await brokerExchange(code, codeVerifier, redirectURL);
+        console.log('[Sync] getAccessToken: tokens stored', data.refresh_token ? '(got refresh token)' : '(NO refresh token!)');
+        return await storeTokenResponse(data);
+    } finally {
+        _interactiveAuthActive--;
+    }
 }
 
 // ---- Drive file operations ----
@@ -840,16 +1273,12 @@ const AUTH_EXPIRED = 'DRIVE_AUTH_EXPIRED';
 // Prevent concurrent syncs (auto-sync firing while a manual sync is in progress, or vice versa)
 let syncInProgress = false;
 
-// Promise controllers for content-script-assisted Drive download.
-// On Orion/WebKit iOS the background page's fetch() freezes the entire JS event
-// loop when the request stalls, making timer-based timeouts impossible.
-// We delegate the large file download to the content script (which has stable
-// fetch behaviour), store the result in storage.local, and resolve these when
-// the content script signals completion.
-let _downloadResolve = null;
-let _downloadReject  = null;
-let _uploadResolve   = null;
-let _uploadReject    = null;
+// MV2 builds (Firefox, Orion on iOS) run Drive sync from the content script (see
+// runForegroundDriveSync in content.js) and use the background only for short, repeatable steps.
+// On Orion the OS suspends or kills the background page mid-operation, and background fetch() of
+// a large body has been seen to freeze its event loop, so a long background-orchestrated sync was
+// the fragile part. MV3 (Chrome service worker) keeps the background-orchestrated _doSync path.
+const IS_MV2 = storageAPI.runtime.getManifest().manifest_version === 2;
 
 // Bracket a background-only IndexedDB merge with a content-script heartbeat. On Orion/iOS the
 // background page is OS-suspended during a message-silent compute window (the merge), freezing its
@@ -1036,91 +1465,17 @@ async function findDriveFile(token, folderId) {
     return null;
 }
 
+// MV3 only (see IS_MV2): a single fetch in the service worker.
 async function readDriveFile(token, fileId, tabId) {
-    const isMV2BackgroundPage = typeof XMLHttpRequest !== 'undefined';
     const t0 = Date.now();
-
-    let parsed, bytes;
-
-    if (isMV2BackgroundPage) {
-        // On Orion/WebKit iOS, fetch() inside the background page freezes the entire
-        // JS event loop when a request stalls — timers stop, AbortController can't fire,
-        // nothing unblocks it. The fix: delegate the download to the content script,
-        // whose fetch() is stable. The background stays idle (event loop free) and
-        // polls storage every second until the content script delivers the result.
-        const STORAGE_KEY = 'driveSyncTempDownload';
-
-        // Clean up any stale result from a previous failed sync
-        await storageAPI.storage.local.remove(STORAGE_KEY);
-
-        // Wire up a Promise that the onMessage handler will resolve when the
-        // content script calls back with SAI_DRIVE_DOWNLOAD_DONE / _ERROR
-        const downloadPromise = new Promise((resolve, reject) => {
-            _downloadResolve = resolve;
-            _downloadReject  = reject;
-        });
-
-        // Tell the content script to start downloading
-        console.log('[Sync] readDriveFile: delegating download to content script (tabId:', tabId, ')');
-        sendSyncProgress(tabId, 'Downloading from Drive…', 3, 5, 'starting…');
-        await storageAPI.tabs.sendMessage(tabId, {
-            type:       'SAI_DRIVE_DOWNLOAD_REQ',
-            token,
-            fileId,
-            storageKey: STORAGE_KEY,
-        });
-
-        // Wait — background is now idle (no fetch in flight), so the event loop is
-        // free to receive the SAI_DRIVE_DOWNLOAD_DONE message from the content script.
-        // The 6-minute outer timeout is a last-resort guard; content script has its
-        // own per-chunk timeouts.
-        const TIMEOUT_MS = 6 * 60 * 1000;
-        let timeoutId;
-        const timeoutPromise = new Promise((_, rej) => {
-            timeoutId = setTimeout(() => rej(new Error('Drive download timed out — no response from content script (6 min)')), TIMEOUT_MS);
-        });
-
-        let downloadResult;
-        try {
-            downloadResult = await Promise.race([downloadPromise, timeoutPromise]);
-        } catch (err) {
-            clearTimeout(timeoutId);
-            _downloadResolve = null;
-            _downloadReject  = null;
-            await storageAPI.storage.local.remove(STORAGE_KEY);
-            // The content script saw a 401. Drop the cached access token, or the
-            // AUTH_EXPIRED retry in runDriveSync gets the same dead token back
-            // from getAccessToken() (it's still "unexpired" locally) and fails
-            // again — for up to an hour.
-            if (err.message === AUTH_EXPIRED) await clearCachedToken();
-            throw err;
-        }
-        clearTimeout(timeoutId);
-
-        if (downloadResult.error) {
-            await storageAPI.storage.local.remove(STORAGE_KEY);
-            throw new Error(downloadResult.error);
-        }
-
-        // Read the parsed data the content script stored
-        const stored = await storageAPI.storage.local.get(STORAGE_KEY);
-        parsed = stored[STORAGE_KEY];
-        await storageAPI.storage.local.remove(STORAGE_KEY);
-        if (!parsed) throw new Error('Drive download result missing from storage');
-
-        bytes = downloadResult.bytes || JSON.stringify(parsed).length;
-
-    } else {
-        // Chrome MV3 service worker: single fetch, large responses handled fine.
-        const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
-        console.log('[Sync] readDriveFile: single fetch download of', fileId);
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-        if (res.status === 401) { await clearCachedToken(); throw new Error(AUTH_EXPIRED); }
-        if (!res.ok) throw new Error(`Drive read failed: ${res.status}`);
-        const cl = parseInt(res.headers.get('content-length') || '0', 10);
-        parsed = await res.json();
-        bytes  = cl || JSON.stringify(parsed).length;
-    }
+    const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+    console.log('[Sync] readDriveFile: single fetch download of', fileId);
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 401) { await clearCachedToken(); throw new Error(AUTH_EXPIRED); }
+    if (!res.ok) throw new Error(`Drive read failed: ${res.status}`);
+    const text = await res.text();
+    const parsed = JSON.parse(text);
+    const bytes = text.length;
 
     const durationMs = Date.now() - t0;
     const format    = parsed._format || 'v1 (legacy)';
@@ -1132,50 +1487,8 @@ async function readDriveFile(token, fileId, tabId) {
     return { data: parsed, bytes, durationMs };
 }
 
+// MV3 only (see IS_MV2).
 async function writeDriveFile(token, fileId, data, folderId, tabId) {
-    const isMV2BackgroundPage = typeof XMLHttpRequest !== 'undefined';
-
-    if (isMV2BackgroundPage) {
-        // On WebKit/Orion, XHR with a large body hangs the background event loop just like
-        // fetch() does. Delegate the upload to the content script, whose fetch() is stable.
-        const STORAGE_KEY = 'driveSyncTempUpload';
-        const sizeKB = (JSON.stringify(data).length / 1024).toFixed(1);
-        console.log('[Sync] writeDriveFile: delegating upload to content script —', sizeKB, 'KB (tabId:', tabId, ')');
-        await storageAPI.storage.local.set({ [STORAGE_KEY]: data });
-        const uploadPromise = new Promise((resolve, reject) => {
-            _uploadResolve = resolve;
-            _uploadReject  = reject;
-        });
-        await storageAPI.tabs.sendMessage(tabId, {
-            type: 'SAI_DRIVE_UPLOAD_REQ',
-            token, fileId, folderId,
-            fileName: DRIVE_FILE_NAME,
-            storageKey: STORAGE_KEY,
-        });
-        const TIMEOUT_MS = 10 * 60 * 1000;
-        let timeoutId;
-        const timeoutPromise = new Promise((_, rej) => {
-            timeoutId = setTimeout(() => rej(new Error('Drive upload timed out — no response from content script (10 min)')), TIMEOUT_MS);
-        });
-        let uploadResult;
-        try {
-            uploadResult = await Promise.race([uploadPromise, timeoutPromise]);
-        } catch (err) {
-            clearTimeout(timeoutId);
-            _uploadResolve = null; _uploadReject = null;
-            await storageAPI.storage.local.remove(STORAGE_KEY);
-            if (err.message === AUTH_EXPIRED) await clearCachedToken(); // see readDriveFile
-            throw err;
-        }
-        clearTimeout(timeoutId);
-        await storageAPI.storage.local.remove(STORAGE_KEY);
-        if (uploadResult.error) throw new Error(uploadResult.error);
-        if (uploadResult.newFileId && !fileId) {
-            await storageAPI.storage.local.set({ driveFileId: uploadResult.newFileId });
-        }
-        return uploadResult.newFileId || fileId;
-    }
-
     // Chrome MV3: fetch with a body works fine in service workers
     const body = JSON.stringify(data);
     const sizeKB = (body.length / 1024).toFixed(1);
@@ -1301,15 +1614,56 @@ async function deleteDriveBackup(token, fileId) {
 function sendSyncProgress(tabId, step, stepNum, totalSteps, detail = '') {
     const message = { type: 'SAI_SYNC_PROGRESS', step, stepNum, totalSteps, detail };
     console.log(`[Sync] Progress [${stepNum}/${totalSteps}]: ${step}${detail ? ' — ' + detail : ''}`);
-    if (tabId != null) {
-        storageAPI.tabs.sendMessage(tabId, message).catch(() => {});
-    } else {
-        storageAPI.tabs.query({ url: '*://spicychat.ai/*' }, tabs => {
-            for (const tab of tabs) {
-                storageAPI.tabs.sendMessage(tab.id, message).catch(() => {});
-            }
-        });
+    if (tabId != null) SAIExt.sendTab(tabId, message).catch(() => {});
+    else SAIExt.broadcastToSpicyTabs(message);
+}
+
+// Settings + Style sections of the Drive file, shared by the MV3 _doSync and the MV2
+// foreground sync (SAI_DRIVE_MERGE_PREFS). A synced section merges remote under local (local
+// changes win), writes back only keys this version still uses, and goes into the new file; an
+// unsynced section is preserved from the remote file as-is. Returns { settings?, style? }.
+async function mergePrefSections(remoteSettings, remoteStyle, syncSettings, syncStyle) {
+    const out = {};
+    const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    if (syncSettings) {
+        // Both sides are checked BEFORE merging: an invalid local value (saved by an older version)
+        // must not shadow a valid synced one, and an invalid remote value must not be written.
+        const localCheck = SAISettings.sanitize(await storageAPI.storage.local.get(SETTINGS_SYNC_KEYS), SETTINGS_SYNC_KEYS);
+        if (localCheck.rejected.length) console.warn('[Sync] ignored invalid local settings:', localCheck.rejected);
+        const localSettings = localCheck.values;
+        const rawRemote = isObj(remoteSettings) ? remoteSettings : {};
+        // Remote values are checked like an imported backup; a bad one is dropped (the local or
+        // default value stays) instead of being written into storage.
+        const remote = SAISettings.sanitize(rawRemote, SETTINGS_SYNC_KEYS);
+        if (remote.rejected.length) console.warn('[Sync] ignored invalid remote settings:', remote.rejected);
+        // Only keys this version still uses are written back — a remote file from an older
+        // version can carry settings for removed features (Classic Layout, WYSIWYG, ...).
+        const toApply = SAISettings.sanitize({ ...remote.values, ...localSettings }, SETTINGS_SYNC_KEYS).values;
+        // The file keeps keys this version doesn't know (an older or newer version may use
+        // them); known keys get the merged, checked value.
+        const merged = { ...rawRemote, ...toApply };
+        console.log('[Sync] settings merge — local keys:', Object.keys(localSettings).length,
+            '| remote keys:', Object.keys(rawRemote).length, '| merged keys:', Object.keys(merged).length);
+        out.settings = merged;
+        if (Object.keys(toApply).length > 0) await storageAPI.storage.local.set(toApply);
+    } else if (isObj(remoteSettings)) {
+        out.settings = remoteSettings;
     }
+    if (syncStyle) {
+        // Each side checked first (see settings above): a malformed local style must not win as
+        // an "empty" style over a good synced one. Only current style keys are written, which
+        // also drops retired Custom Style data an older version left in the Drive file.
+        const localStyle = SAISettings.sanitize(await storageAPI.storage.local.get(STYLE_SYNC_KEYS), STYLE_SYNC_KEYS).values;
+        const base = SAISettings.sanitize(isObj(remoteStyle) ? remoteStyle : {}, STYLE_SYNC_KEYS).values;
+        const toApply = { ...base, ...localStyle };
+        console.log('[Sync] style merge — local keys:', Object.keys(localStyle).length,
+            '| remote keys:', Object.keys(base).length, '| merged keys:', Object.keys(toApply).length);
+        out.style = toApply;
+        if (Object.keys(toApply).length > 0) await storageAPI.storage.local.set(toApply);
+    } else if (isObj(remoteStyle)) {
+        out.style = remoteStyle;
+    }
+    return out;
 }
 
 // ---- Main sync orchestrator ----
@@ -1381,7 +1735,7 @@ async function _doSync(interactive, syncOptions, tabId) {
                 try {
                     if (fileId) {
                         const tMerge = Date.now();
-                        const written = await statsOp(db => idbBulkMergeNested(db, remoteStats));
+                        const written = await statsOp((db, ctx) => idbBulkMergeNested(db, remoteStats, ctx));
                         console.log('[Sync] _doSync: merged remote stats into IDB in', Date.now() - tMerge,
                             'ms — remote bots:', remoteBots, '| records upserted:', written);
                     }
@@ -1412,57 +1766,13 @@ async function _doSync(interactive, syncOptions, tabId) {
         else                                { console.log('[Sync] _doSync: stats not synced and no remote stats to preserve'); }
     }
 
-    // ---- Settings ----
-    if (syncSettings) {
-        const localStored = await storageAPI.storage.local.get(SETTINGS_SYNC_KEYS);
-        const localSettings = {};
-        for (const key of SETTINGS_SYNC_KEYS) {
-            if (localStored[key] !== undefined) localSettings[key] = localStored[key];
-        }
-        const remoteSettings = (isV2 && remote && remote.settings) ? remote.settings : {};
-        // Merge: remote as base, local overwrites (local changes take precedence)
-        const merged = { ...remoteSettings, ...localSettings };
-        console.log('[Sync] _doSync: settings merge — local keys:', Object.keys(localSettings).length,
-            '| remote keys:', Object.keys(remoteSettings).length,
-            '| merged keys:', Object.keys(merged).length);
-        newFile.settings = merged;
-        // Only write back keys this version still uses — a remote file from an older
-        // version can carry settings for removed features (Classic Layout, WYSIWYG, ...).
-        const toApply = pickKeys(merged, SETTINGS_SYNC_KEYS);
-        if (Object.keys(toApply).length > 0) {
-            await storageAPI.storage.local.set(toApply);
-        }
-    } else if (isV2 && remote && remote.settings) {
-        newFile.settings = remote.settings; // preserve
-        console.log('[Sync] _doSync: settings not synced — preserving remote settings');
-    }
+    // ---- Settings + Style ----
+    Object.assign(newFile, await mergePrefSections(
+        isV2 && remote ? remote.settings : null,
+        isV2 && remote ? remote.style : null,
+        syncSettings, syncStyle));
 
-    // ---- Style ----
-    if (syncStyle) {
-        const localStored = await storageAPI.storage.local.get(STYLE_SYNC_KEYS);
-        const localStyle = {};
-        for (const key of STYLE_SYNC_KEYS) {
-            if (localStored[key] !== undefined) localStyle[key] = localStored[key];
-        }
-        const remoteStyle = (isV2 && remote && remote.style) ? remote.style : {};
-        const merged = { ...remoteStyle, ...localStyle };
-        console.log('[Sync] _doSync: style merge — local keys:', Object.keys(localStyle).length,
-            '| remote keys:', Object.keys(remoteStyle).length,
-            '| merged keys:', Object.keys(merged).length);
-        // Write only current style keys: this also drops retired Custom Style data
-        // that an older version left in the Drive file.
-        const toApply = pickKeys(merged, STYLE_SYNC_KEYS);
-        newFile.style = toApply;
-        if (Object.keys(toApply).length > 0) {
-            await storageAPI.storage.local.set(toApply);
-        }
-    } else if (isV2 && remote && remote.style) {
-        newFile.style = remote.style; // preserve
-        console.log('[Sync] _doSync: style not synced — preserving remote style');
-    }
-
-    const uploadPayloadKB = (JSON.stringify(newFile).length / 1024).toFixed(1);
-    console.log('[Sync] _doSync: upload payload', uploadPayloadKB, 'KB — sections:', Object.keys(newFile).filter(k => k !== '_format').join(', ') || 'none');
+    console.log('[Sync] _doSync: sections:', Object.keys(newFile).filter(k => k !== '_format').join(', ') || 'none');
     sendSyncProgress(tabId, 'Uploading to Drive…', 5, 5);
     const newFileId = await writeDriveFile(token, fileId, newFile, folderId, tabId);
     await storageAPI.storage.local.set({ driveLastSync: Date.now() });
@@ -1471,19 +1781,55 @@ async function _doSync(interactive, syncOptions, tabId) {
     return { success: true, fileId: newFileId, syncedSettings: syncSettings || syncStyle };
 }
 
+function driveConfigError() {
+    if (!DRIVE_CLIENT_ID || DRIVE_CLIENT_ID.startsWith('YOUR_')) {
+        return 'Google Drive sync is not configured. Please contact support.';
+    }
+    if (!TOKEN_BROKER_URL || TOKEN_BROKER_URL.includes('YOUR-SUBDOMAIN')) {
+        return 'Google Drive sync is not configured (token broker URL not set). Please contact support.';
+    }
+    // No identity check here: a stored refresh token works without it, and interactive sign-in
+    // falls back to the tab flow when launchWebAuthFlow is missing (getAccessToken).
+    return null;
+}
+
+// Pick the SpicyChat tab to work through: the preferred one if given, else an ACTIVE one (its
+// content script is running; a backgrounded tab on iOS is frozen), else any. null if none open.
+async function findSpicyChatTab(preferredTabId) {
+    if (preferredTabId != null) return preferredTabId;
+    try {
+        const tabs = await SAIExt.spicyTabs();
+        const list = tabs || [];
+        const live = list.find(t => t.active) || list[0];
+        return live ? live.id : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+const NO_SPICYCHAT_TAB_MSG = 'Open spicychat.ai in a tab first — on this browser, Drive sync runs through the SpicyChat page.';
+
+// MV2: hand the whole sync to a SpicyChat tab's foreground runner and relay its result.
+async function forwardSyncToTab(tabId, interactive, syncOptions, auto) {
+    const target = await findSpicyChatTab(tabId);
+    if (target == null) return { success: false, error: NO_SPICYCHAT_TAB_MSG, noTab: true };
+    try {
+        const res = await storageAPI.tabs.sendMessage(target, {
+            type: 'SAI_DRIVE_RUN_SYNC', interactive: !!interactive, auto: !!auto, ...(syncOptions || {})
+        });
+        return res || { success: false, tabUnreachable: true, error: 'The SpicyChat tab did not answer — reload it and try again.' };
+    } catch (err) {
+        return { success: false, tabUnreachable: true, error: 'Could not reach the SpicyChat tab (' + err.message + ') — reload it and try again.' };
+    }
+}
+
 async function runDriveSync(interactive, syncOptions, tabId) {
+    const cfgErr = driveConfigError();
+    if (cfgErr) return { success: false, error: cfgErr };
+    if (IS_MV2) return forwardSyncToTab(tabId, interactive, syncOptions, false);
     if (syncInProgress) {
         console.warn('[Sync] runDriveSync: already in progress, skipping', interactive ? '(manual)' : '(auto)');
         return { success: false, alreadyRunning: true, error: 'Sync already in progress — please wait…' };
-    }
-    if (!DRIVE_CLIENT_ID || DRIVE_CLIENT_ID.startsWith('YOUR_')) {
-        return { success: false, error: 'Google Drive sync is not configured. Please contact support.' };
-    }
-    if (!TOKEN_BROKER_URL || TOKEN_BROKER_URL.includes('YOUR-SUBDOMAIN')) {
-        return { success: false, error: 'Google Drive sync is not configured (token broker URL not set). Please contact support.' };
-    }
-    if (!storageAPI.identity || !storageAPI.identity.launchWebAuthFlow) {
-        return { success: false, error: 'Sign-in is not available on this browser. Try the desktop version.' };
     }
 
     syncInProgress = true;
@@ -1493,8 +1839,11 @@ async function runDriveSync(interactive, syncOptions, tabId) {
             return await _doSync(interactive, syncOptions, tabId);
         } catch (err) {
             if (err.message === AUTH_EXPIRED) {
-                console.warn('[Sync] Token expired/revoked, re-authenticating...');
-                return await _doSync(true, syncOptions, tabId);
+                // Drive rejected the cached token (the 401 path already cleared it). Retry with the
+                // SAME interactivity: a silent auto-sync must refresh silently, never pop a consent
+                // screen the user didn't ask for.
+                console.warn('[Sync] Token expired/revoked, retrying', interactive ? 'with sign-in' : 'silently');
+                return await _doSync(interactive, syncOptions, tabId);
             }
             throw err;
         }
@@ -1508,22 +1857,149 @@ async function runDriveSync(interactive, syncOptions, tabId) {
     }
 }
 
+// ---- MV2 foreground-sync steps (called by content.js runForegroundDriveSync) ----
+// Cross-tab / cross-restart lock: a lease in storage.local, because the background page (and its
+// in-memory state) can be killed between steps on Orion. A lease left by a tab that was closed
+// mid-sync simply expires. Acquisition is serialized in-page so two tabs can't both win.
+const SYNC_LEASE_KEY = 'driveSyncLease';
+const SYNC_LEASE_MS  = 15 * 60 * 1000;
+let _leaseChain = Promise.resolve();
+function withLeaseLock(fn) {
+    const run = _leaseChain.catch(() => {}).then(fn);
+    _leaseChain = run.catch(() => {});
+    return run;
+}
+function acquireSyncLease(leaseId) {
+    return withLeaseLock(async () => {
+        if (_selfReloadCommitted) return false;   // the page is reloading (stats self-heal)
+        const cur = (await storageAPI.storage.local.get(SYNC_LEASE_KEY))[SYNC_LEASE_KEY];
+        if (cur && cur.id !== leaseId && cur.until > Date.now()) return false;
+        await storageAPI.storage.local.set({ [SYNC_LEASE_KEY]: { id: leaseId, until: Date.now() + SYNC_LEASE_MS } });
+        return true;
+    });
+}
+function releaseSyncLease(leaseId) {
+    return withLeaseLock(async () => {
+        const cur = (await storageAPI.storage.local.get(SYNC_LEASE_KEY))[SYNC_LEASE_KEY];
+        if (cur && cur.id === leaseId) await storageAPI.storage.local.remove(SYNC_LEASE_KEY);
+    });
+}
+// Extend a lease we still own. One that expired is still ours while nobody replaced it;
+// a removed lease (Disconnect, Clear All Data) or another tab's lease means we lost it.
+function renewSyncLease(leaseId) {
+    return withLeaseLock(async () => {
+        const cur = (await storageAPI.storage.local.get(SYNC_LEASE_KEY))[SYNC_LEASE_KEY];
+        if (!cur || cur.id !== leaseId) return false;
+        await storageAPI.storage.local.set({ [SYNC_LEASE_KEY]: { id: leaseId, until: Date.now() + SYNC_LEASE_MS } });
+        return true;
+    });
+}
+async function holdsSyncLease(leaseId) {
+    const cur = (await storageAPI.storage.local.get(SYNC_LEASE_KEY))[SYNC_LEASE_KEY];
+    return !!(cur && cur.id === leaseId && cur.until > Date.now());
+}
+
+// True when silent auth failed because the sign-in is really gone (no refresh token left), as
+// opposed to a transient broker/network failure (getAccessToken(false) keeps the refresh token).
+async function signInIsGone() {
+    const { driveRefreshToken } = await storageAPI.storage.local.get('driveRefreshToken');
+    return !driveRefreshToken;
+}
+
+// Step 1: lock, token, folder, file. Retries once interactively on a 401 when allowed.
+async function foregroundSyncBegin(message) {
+    const cfgErr = driveConfigError();
+    if (cfgErr) return { success: false, error: cfgErr };
+    const { leaseId, interactive, auto } = message;
+    if (typeof leaseId !== 'string' || !leaseId) return { success: false, error: 'bad lease id' };
+    if (!(await acquireSyncLease(leaseId))) {
+        return { success: false, alreadyRunning: true, error: 'Sync already in progress — please wait…' };
+    }
+    try {
+        const resolveTarget = async (allowInteractive) => {
+            const token = await getAccessToken(allowInteractive);
+            if (!token) return null;
+            const folderId = await getOrCreateToolkitFolder(token);
+            const fileId = await findDriveFile(token, folderId);
+            return { token, folderId, fileId };
+        };
+        let target;
+        try {
+            target = await resolveTarget(!!interactive);
+        } catch (err) {
+            if (err.message !== AUTH_EXPIRED || !interactive) throw err;
+            target = await resolveTarget(true);
+        }
+        if (!target) {
+            await releaseSyncLease(leaseId);
+            const authRequired = await signInIsGone();
+            if (auto) await recordAutoSyncStatus(false, authRequired ? 'Google sign-in expired — sign in again.' : 'Could not reach Google — will retry.');
+            if (auto && authRequired) notifyAuthRequired();
+            return { success: false, error: 'auth_silent_fail', authRequired };
+        }
+        return { success: true, ...target };
+    } catch (err) {
+        await releaseSyncLease(leaseId);
+        const msg = friendlyError(err);
+        if (auto) await recordAutoSyncStatus(false, msg);
+        return { success: false, error: msg };
+    }
+}
+
+// A fresh token after Drive rejected the current one (401) mid-sync.
+async function foregroundSyncToken(message) {
+    if (!(await holdsSyncLease(message.leaseId))) return { success: false, error: 'Sync lock lost — please sync again.' };
+    try {
+        await clearCachedToken();
+        const token = await getAccessToken(!!message.interactive);
+        return token ? { success: true, token } : { success: false, error: friendlyError(new Error(AUTH_EXPIRED)) };
+    } catch (err) {
+        return { success: false, error: friendlyError(err) };
+    }
+}
+
+// Last step: record the outcome and release the lock. Safe to repeat.
+async function foregroundSyncFinish(message) {
+    const { leaseId, success, fileId, auto } = message;
+    const userMsg = success ? null : friendlyError(new Error(message.error || 'Sync failed'));
+    if (success) {
+        // Only the lease holder records the result: a lost lease means Disconnect, Clear All
+        // Data or a newer sync replaced this one, and its file id / timestamp must not win.
+        const recorded = await withLeaseLock(async () => {
+            const got = await storageAPI.storage.local.get([SYNC_LEASE_KEY, 'driveSyncFinishedLease']);
+            const cur = got[SYNC_LEASE_KEY];
+            if (got.driveSyncFinishedLease === leaseId) return 'repeat';   // reply to an earlier Finish was lost
+            if (!cur || cur.id !== leaseId) return false;
+            const updates = { driveLastSync: Date.now(), driveSyncFinishedLease: leaseId };
+            if (typeof fileId === 'string' && fileId) updates.driveFileId = fileId;
+            await storageAPI.storage.local.set(updates);
+            return true;
+        }).catch(err => { console.warn('[Drive Sync] could not record the finished sync:', err); return null; });
+        if (recorded === false) return { success: false, error: 'This sync was replaced by another one before it finished.' };
+        if (recorded === null) return { success: false, error: 'Uploaded to Drive, but the sync could not be recorded — please sync again.' };
+        if (recorded === 'repeat') {
+            // The earlier Finish committed but may have died before releasing: release now if
+            // the lease is still ours (releaseSyncLease leaves a newer sync's lease alone).
+            await releaseSyncLease(leaseId).catch(() => {});
+            return { success: true, message: null };
+        }
+    }
+    if (auto) await recordAutoSyncStatus(!!success, userMsg);
+    await releaseSyncLease(leaseId);
+    if (success) notifySpicyChatTabs();
+    return { success: true, message: userMsg };
+}
+
 // ---- Notify SpicyChat tabs that stats have been updated ----
 
+// Through SAIExt: tabs.query used to get a callback here, which is the chrome.* calling style;
+// `browser.*` (Firefox/Orion) is promise-based, so this now uses one style on every browser.
 function notifySpicyChatTabs() {
-    storageAPI.tabs.query({ url: '*://spicychat.ai/*' }, tabs => {
-        for (const tab of tabs) {
-            storageAPI.tabs.sendMessage(tab.id, { type: 'SAI_DRIVE_SYNC_COMPLETE' }).catch(() => {});
-        }
-    });
+    SAIExt.broadcastToSpicyTabs({ type: 'SAI_DRIVE_SYNC_COMPLETE' });
 }
 
 function notifyAuthRequired() {
-    storageAPI.tabs.query({ url: '*://spicychat.ai/*' }, tabs => {
-        for (const tab of tabs) {
-            storageAPI.tabs.sendMessage(tab.id, { type: 'SAI_DRIVE_AUTH_REQUIRED' }).catch(() => {});
-        }
-    });
+    SAIExt.broadcastToSpicyTabs({ type: 'SAI_DRIVE_AUTH_REQUIRED' });
 }
 
 // ---- Notify already-open SpicyChat tabs that the extension just updated ----
@@ -1534,43 +2010,110 @@ function notifyAuthRequired() {
 // load-time checkForUpdateNotification() path in content.js remains the
 // reliable fallback for whenever it doesn't (no tab open, or delivery fails).
 function notifyTabsOfExtensionUpdate(version) {
-    storageAPI.tabs.query({ url: '*://spicychat.ai/*' }, tabs => {
-        for (const tab of tabs) {
-            storageAPI.tabs.sendMessage(tab.id, { type: 'SAI_EXTENSION_UPDATED', version }).catch(() => {});
-        }
-    });
+    SAIExt.broadcastToSpicyTabs({ type: 'SAI_EXTENSION_UPDATED', version });
 }
 
-// ---- Auto-sync alarm ----
+// ---- Auto-sync ----
+// Browsers clear alarms when the extension updates (Firefox also on browser restart), and the
+// alarm used to be created ONLY when the toggle changed — so after any update auto-sync silently
+// stopped. ensureAutoSyncAlarm() re-creates it from the saved prefs on every background start.
+// On Orion the background is suspended most of the time and alarms can't be relied on to fire at
+// all, so content.js also runs a catch-up check whenever a SpicyChat tab is in front
+// (maybeRunAutoSyncCatchUp). Every attempt's outcome is recorded in driveAutoSyncStatus so the UI
+// can show when auto-sync last ran and why it failed.
 
-storageAPI.alarms.onAlarm.addListener(async (alarm) => {
-    if (alarm.name !== AUTO_SYNC_ALARM_NAME) return;
-    const stored = await storageAPI.storage.local.get(['driveFileId', 'driveAutoSync']);
-    if (!stored.driveAutoSync || !stored.driveFileId) return;
+const AUTO_SYNC_STATUS_KEY = 'driveAutoSyncStatus';
+
+function autoSyncIntervalMinutes(v) {
+    return SAISettings.effective('driveAutoSyncInterval', v);
+}
+
+// strict: throw when the alarm can't be scheduled (the settings toggle reports it). At
+// startup it is best-effort — the next background start or toggle tries again.
+async function ensureAutoSyncAlarm(strict = false) {
     try {
-        // Resolve a spicychat tab to delegate the Drive HTTP through. On MV2/Orion the
-        // background can't fetch large payloads itself (it freezes), so readDriveFile/
-        // writeDriveFile delegate to a content tab — without a tabId that delegation
-        // rejects and auto-sync silently does nothing. On Chrome MV3 the direct-fetch
-        // path ignores tabId, so passing it (or null) is harmless there.
-        const tabId = await new Promise(resolve => {
-            storageAPI.tabs.query({ url: '*://spicychat.ai/*' }, tabs => {
-                // Prefer an ACTIVE (foreground) tab: its content script is alive and can drive the
-                // merge heartbeat (runWithMergeHeartbeat). A backgrounded tab on Orion is itself
-                // frozen and can't ping, so auto-sync's merge would run unprotected — picking the
-                // active tab gives it the best chance. Falls back to any tab for HTTP delegation.
-                const list = tabs || [];
-                const live = list.find(t => t.active) || list[0];
-                resolve(live ? live.id : null);
-            });
-        });
-        const result = await runDriveSync(false, { syncStats: true, syncSettings: false, syncStyle: false }, tabId);
-        if (result && result.success) notifySpicyChatTabs();
-        else if (result && result.error === 'auth_silent_fail') notifyAuthRequired();
+        const s = await storageAPI.storage.local.get(SAISettings.defaults(['driveAutoSync', 'driveAutoSyncInterval']));
+        if (!s.driveAutoSync) { await storageAPI.alarms.clear(AUTO_SYNC_ALARM_NAME); return; }
+        const period = autoSyncIntervalMinutes(s.driveAutoSyncInterval);
+        let existing = null;
+        try { existing = await storageAPI.alarms.get(AUTO_SYNC_ALARM_NAME); } catch (_) {}
+        if (!existing || existing.periodInMinutes !== period) {
+            // create() returns a promise on MV3/Firefox and undefined on older MV2 engines.
+            await storageAPI.alarms.create(AUTO_SYNC_ALARM_NAME, { delayInMinutes: period, periodInMinutes: period });
+            const made = await storageAPI.alarms.get(AUTO_SYNC_ALARM_NAME);
+            if (!made) throw new Error('the browser did not schedule the auto-sync alarm');
+            console.log('[Drive Auto-Sync] alarm (re)created — every', period, 'min');
+        }
     } catch (err) {
-        console.warn('[Drive Auto-Sync] Failed:', err.message);
+        console.warn('[Drive Auto-Sync] could not set up the alarm:', err && err.message);
+        if (strict) throw err;
     }
+}
+
+// skipped: nothing was attempted (no SpicyChat tab to run it in). A skip is shown, but it
+// doesn't count as an attempt, so a tab opened right after still catches up at once.
+async function recordAutoSyncStatus(ok, message, skipped = false) {
+    try {
+        const status = { at: Date.now(), ok: !!ok, message: message || null };
+        if (skipped) status.skipped = true;
+        await storageAPI.storage.local.set({ [AUTO_SYNC_STATUS_KEY]: status });
+    } catch (_) {}
+}
+function lastAutoSyncAttempt(s) {
+    const st = s[AUTO_SYNC_STATUS_KEY];
+    return Math.max(s.driveLastSync || 0, (st && !st.skipped && st.at) || 0);
+}
+
+// trigger: 'alarm' (periodic) or 'catch-up' (a tab came to the front and the last attempt is
+// older than the interval — the background re-checks that, so a burst of tabs can't stack syncs).
+async function runAutoSync(trigger, preferredTabId) {
+    const s = await storageAPI.storage.local.get(['driveFileId', 'driveAutoSync', 'driveAutoSyncInterval', 'driveLastSync', AUTO_SYNC_STATUS_KEY]);
+    if (!s.driveAutoSync || !s.driveFileId) return { skipped: 'off' };
+    if (trigger === 'catch-up') {
+        const last = lastAutoSyncAttempt(s);
+        if (Date.now() - last < autoSyncIntervalMinutes(s.driveAutoSyncInterval) * 60000) return { skipped: 'not due' };
+    }
+    console.log('[Drive Auto-Sync] running — trigger:', trigger);
+    const options = { syncStats: true, syncSettings: false, syncStyle: false };
+    if (IS_MV2) {
+        const tabId = await findSpicyChatTab(preferredTabId);
+        if (tabId == null) { await recordAutoSyncStatus(false, 'Skipped — no SpicyChat tab was open.', true); return { skipped: 'no tab' }; }
+        // The tab's runner records the outcome itself (foregroundSyncBegin/Finish) — only a
+        // tab that never answered is recorded here.
+        const res = await forwardSyncToTab(tabId, false, options, true);
+        if (res && !res.success && (res.noTab || res.tabUnreachable)) {
+            await recordAutoSyncStatus(false, res.error, true);
+        }
+        return res;
+    }
+    const tabId = await findSpicyChatTab(preferredTabId);
+    const result = await runDriveSync(false, options, tabId);
+    if (result && result.success) {
+        await recordAutoSyncStatus(true, null);
+        notifySpicyChatTabs();
+    } else if (result && result.alreadyRunning) {
+        // a manual sync is running — not an auto-sync failure
+    } else if (result && result.error === 'auth_silent_fail') {
+        const gone = await signInIsGone();
+        await recordAutoSyncStatus(false, gone ? 'Google sign-in expired — sign in again.' : 'Could not reach Google — will retry.');
+        if (gone) notifyAuthRequired();
+    } else {
+        await recordAutoSyncStatus(false, (result && result.error) || 'Sync failed');
+    }
+    return result;
+}
+
+storageAPI.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== AUTO_SYNC_ALARM_NAME) return;
+    runAutoSync('alarm', null).catch(err => console.warn('[Drive Auto-Sync] Failed:', err && err.message));
 });
+
+// Every background start (MV2 page load, MV3 service-worker spin-up, browser start, update).
+ensureAutoSyncAlarm();
+// Staging keys from the pre-1.3.6 MV2 sync, which parked the whole Drive file in storage.local
+// while bouncing it through a tab. An interrupted sync could leave several MB behind for good.
+storageAPI.storage.local.remove(['driveSyncTempDownload', 'driveSyncTempUpload']).catch(() => {});
+if (storageAPI.runtime.onStartup) storageAPI.runtime.onStartup.addListener(() => { ensureAutoSyncAlarm(); });
 
 // =============================================================================
 // INSTALLATION / UPDATE EVENTS
@@ -1578,16 +2121,10 @@ storageAPI.alarms.onAlarm.addListener(async (alarm) => {
 
 storageAPI.runtime.onInstalled.addListener(async (details) => {
     if (details.reason === 'install') {
-        await storageAPI.storage.local.set({
-            'enableSidebarLayout':      false,
-            'enableHideForYou':         true,
-            'enablePageJump':           true,
-            'showGenerationStats':      false,
-            'timestampDateFirst':       true,
-            'lastSeenVersion':          null,
-            'driveAutoSync':            false,
-            'driveAutoSyncInterval':    10
-        });
+        // Settings are NOT seeded: an absent key reads as its settings-schema.js default, and
+        // staying absent lets the first Drive sync on this device adopt the synced value
+        // (seeded defaults used to count as local changes and win over the synced settings).
+        await storageAPI.storage.local.set({ 'lastSeenVersion': null });
         console.log('[Core] Extension installed');
     } else if (details.reason === 'update') {
         const currentVersion = storageAPI.runtime.getManifest().version;
@@ -1599,6 +2136,7 @@ storageAPI.runtime.onInstalled.addListener(async (details) => {
         console.log('[Core] Update notification flag set successfully');
         notifyTabsOfExtensionUpdate(currentVersion);
     }
+    ensureAutoSyncAlarm();   // updates clear alarms
 });
 
 // =============================================================================
@@ -1616,7 +2154,9 @@ storageAPI.runtime.onConnect.addListener((port) => {
     if (port.name === 'sai-wake') { console.log('[Core] wake port opened by content script'); return; }
     if (port.name !== 'sai-sync-keepalive') return;
     console.log('[Sync] keepalive port opened — background will stay alive until port closes');
+    _keepalivePorts++;   // a sync is running: the dead-database self-reload waits for it
     port.onDisconnect.addListener(() => {
+        _keepalivePorts = Math.max(0, _keepalivePorts - 1);
         console.log('[Sync] keepalive port closed — background lifecycle no longer pinned');
     });
 });
@@ -1626,11 +2166,6 @@ storageAPI.runtime.onConnect.addListener((port) => {
 // =============================================================================
 
 storageAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message.type === 'getSettings') {
-        storageAPI.storage.local.get(null).then(sendResponse);
-        return true;
-    }
-
     if (message.type === 'ping') {
         sendResponse({ pong: true });
         return false;   // answered synchronously — returning true would hold the channel open
@@ -1668,53 +2203,59 @@ storageAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
 
-    // Callbacks from the content-script-assisted download path
-    if (message.type === 'SAI_DRIVE_DOWNLOAD_DONE') {
-        console.log('[Sync] SAI_DRIVE_DOWNLOAD_DONE received — bytes:', message.bytes);
-        if (_downloadResolve) { _downloadResolve({ bytes: message.bytes }); _downloadResolve = null; _downloadReject = null; }
-        return false;
-    }
-    if (message.type === 'SAI_DRIVE_DOWNLOAD_ERROR') {
-        console.warn('[Sync] SAI_DRIVE_DOWNLOAD_ERROR received —', message.error);
-        if (_downloadReject) { _downloadReject(new Error(message.error)); _downloadResolve = null; _downloadReject = null; }
-        return false;
-    }
-    if (message.type === 'SAI_DRIVE_DOWNLOAD_PROGRESS') {
-        const tabId = sender.tab ? sender.tab.id : null;
-        sendSyncProgress(tabId, 'Downloading from Drive…', 3, 5, message.detail);
-        return false;
-    }
-
-    // Callbacks from the content-script-assisted upload path
-    if (message.type === 'SAI_DRIVE_UPLOAD_DONE') {
-        console.log('[Sync] SAI_DRIVE_UPLOAD_DONE received — newFileId:', message.newFileId);
-        if (_uploadResolve) { _uploadResolve({ newFileId: message.newFileId }); _uploadResolve = null; _uploadReject = null; }
-        return false;
-    }
-    if (message.type === 'SAI_DRIVE_UPLOAD_ERROR') {
-        console.warn('[Sync] SAI_DRIVE_UPLOAD_ERROR received —', message.error);
-        if (_uploadReject) { _uploadReject(new Error(message.error)); _uploadResolve = null; _uploadReject = null; }
-        return false;
-    }
-    if (message.type === 'SAI_DRIVE_UPLOAD_PROGRESS') {
-        const tabId = sender.tab ? sender.tab.id : null;
-        sendSyncProgress(tabId, 'Uploading to Drive…', 5, 5, message.detail);
-        return false;
-    }
-
     if (message.type === 'SAI_DRIVE_SET_AUTO_SYNC') {
         (async () => {
             try {
-                if (message.enabled && message.intervalMinutes) {
-                    storageAPI.alarms.create(AUTO_SYNC_ALARM_NAME, { periodInMinutes: message.intervalMinutes });
-                } else {
-                    storageAPI.alarms.clear(AUTO_SYNC_ALARM_NAME);
+                // The UI saves driveAutoSync/driveAutoSyncInterval before sending this; the message
+                // values are applied too in case that write hasn't landed yet.
+                if (typeof message.enabled === 'boolean') {
+                    const upd = { driveAutoSync: message.enabled };
+                    if (message.intervalMinutes) upd.driveAutoSyncInterval = autoSyncIntervalMinutes(message.intervalMinutes);
+                    await storageAPI.storage.local.set(upd);
                 }
+                await storageAPI.alarms.clear(AUTO_SYNC_ALARM_NAME);
+                await ensureAutoSyncAlarm(true);
                 sendResponse({ success: true });
             } catch (err) {
                 sendResponse({ success: false, error: err.message });
             }
         })();
+        return true;
+    }
+
+    // A SpicyChat tab came to the front with auto-sync overdue (MV3; MV2 tabs run it themselves).
+    if (message.type === 'SAI_DRIVE_AUTO_SYNC_DUE') {
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        runAutoSync('catch-up', tabId)
+            .then(res => sendResponse(res || { skipped: 'none' }))
+            .catch(err => sendResponse({ success: false, error: err.message }));
+        return true;
+    }
+
+    // ---- MV2 foreground-sync steps ----
+    if (message.type === 'SAI_DRIVE_SYNC_BEGIN') {
+        foregroundSyncBegin(message).then(sendResponse).catch(err => sendResponse({ success: false, error: friendlyError(err) }));
+        return true;
+    }
+    if (message.type === 'SAI_DRIVE_SYNC_TOKEN') {
+        foregroundSyncToken(message).then(sendResponse).catch(err => sendResponse({ success: false, error: friendlyError(err) }));
+        return true;
+    }
+    if (message.type === 'SAI_DRIVE_MERGE_PREFS') {
+        mergePrefSections(message.remoteSettings, message.remoteStyle, !!message.syncSettings, !!message.syncStyle)
+            .then(sections => sendResponse({ success: true, sections }))
+            .catch(err => sendResponse({ success: false, error: err.message }));
+        return true;
+    }
+    if (message.type === 'SAI_DRIVE_SYNC_RENEW') {
+        renewSyncLease(message.leaseId)
+            .then(ok => sendResponse({ success: !!ok }))
+            .catch(err => sendResponse({ success: false, error: err.message }));
+        return true;
+    }
+
+    if (message.type === 'SAI_DRIVE_SYNC_FINISH') {
+        foregroundSyncFinish(message).then(sendResponse).catch(err => sendResponse({ success: false, error: err.message }));
         return true;
     }
 
@@ -1746,6 +2287,10 @@ storageAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // (account chooser forced). This is the in-app replacement for "clear cookies".
     if (message.type === 'SAI_DRIVE_RECONNECT') {
         (async () => {
+            // Counted as a sign-in from before the revoke, so the stats self-reload can't land
+            // between revoking the old grant and finishing the new sign-in.
+            if (_selfReloadCommitted) { sendResponse({ success: false, error: 'The extension is restarting — try again in a moment.' }); return; }
+            _interactiveAuthActive++;
             try {
                 await revokeDriveTokens();
                 await storageAPI.storage.local.remove(['driveAccessToken', 'driveRefreshToken', 'driveTokenExpiry', 'driveBackupFolderId']);
@@ -1756,6 +2301,8 @@ storageAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
                                error: status.state === 'ok' ? undefined : 'Signed in, but Drive still rejected the token.' });
             } catch (err) {
                 sendResponse({ success: false, error: friendlyError(err) });
+            } finally {
+                _interactiveAuthActive--;
             }
         })();
         return true;
@@ -1819,6 +2366,24 @@ storageAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Content scripts cannot see the extension-origin IndexedDB, so all stats
     // reads/writes are funnelled here. Every handler awaits migration first.
 
+    if (message.type === 'SAI_STATS_HEALTH') {
+        checkStatsDbHealth()
+            .then(r => sendResponse({ success: true, bootId: BG_BOOT_ID, bootedAt: BG_BOOTED_AT, ...r }))
+            .catch(err => sendResponse({ success: false, bootId: BG_BOOT_ID, error: err.message }));
+        return true;
+    }
+
+    // Debug Mode button: reload this page now (skips the rate limit, not the sync/sign-in guards),
+    // to test whether Orion honours a background-page reload at all.
+    if (message.type === 'SAI_DEBUG_BG_SELF_RELOAD') {
+        storageAPI.storage.local.get('debugMode').then(async s => {
+            if (s.debugMode !== true) return sendResponse({ success: false, error: 'Debug Mode is off' });
+            const r = await requestSelfReload('Debug Mode button', true);
+            sendResponse({ success: true, bootId: BG_BOOT_ID, bootedAt: BG_BOOTED_AT, ...r });
+        }).catch(err => sendResponse({ success: false, error: err.message }));
+        return true;
+    }
+
     if (message.type === 'SAI_STATS_GET_CHARACTER') {
         statsOp(db => idbGetCharacter(db, message.characterId))
             .then(stats => sendResponse({ success: true, stats }))
@@ -1844,8 +2409,26 @@ storageAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // Restore-from-backup / file-import run the SAME background-only merge as Drive sync, so they
         // need the same suspend guard. Drive it from the originating tab.
         const _importTab = sender && sender.tab ? sender.tab.id : null;
-        runWithMergeHeartbeat(_importTab, () => statsOp(db => idbBulkMergeNested(db, message.stats || {})))
+        runWithMergeHeartbeat(_importTab, () => statsOp((db, ctx) => idbBulkMergeNested(db, message.stats || {}, ctx)))
             .then(written => sendResponse({ success: true, written }))
+            .catch(err => sendResponse({ success: false, error: err.message }));
+        return true;
+    }
+
+    // Foreground-sync batches (MV2): small, idempotent, one transaction each.
+    if (message.type === 'SAI_STATS_MERGE_BATCH') {
+        const records = Array.isArray(message.records) ? message.records : [];
+        statsOp(db => idbMergeBatch(db, records))
+            .then(written => sendResponse({ success: true, written }))
+            .catch(err => sendResponse({ success: false, error: err.message }));
+        return true;
+    }
+
+    if (message.type === 'SAI_STATS_EXPORT_PAGE') {
+        const limit = Math.min(Math.max(parseInt(message.limit, 10) || 1000, 1), 5000);
+        const after = typeof message.after === 'string' ? message.after : null;
+        statsOp(db => idbExportPage(db, after, limit))
+            .then(page => sendResponse({ success: true, ...page }))
             .catch(err => sendResponse({ success: false, error: err.message }));
         return true;
     }
@@ -1858,7 +2441,18 @@ storageAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (message.type === 'SAI_STATS_PRUNE') {
-        statsOp(db => idbPrune(db))
+        // Null-only records can only come from the legacy pre-IDB blob (every current write path
+        // skips them), so a full-store scan on every page load is wasted work queued ahead of live
+        // stats. Run it once per install unless explicitly forced.
+        (async () => {
+            if (!message.force) {
+                const f = await storageAPI.storage.local.get('statsNullPruneDone');
+                if (f.statsNullPruneDone) return 0;
+            }
+            const removed = await statsOp(db => idbPrune(db));
+            await storageAPI.storage.local.set({ statsNullPruneDone: true });
+            return removed;
+        })()
             .then(removed => sendResponse({ success: true, removed }))
             .catch(err => sendResponse({ success: false, error: err.message }));
         return true;
